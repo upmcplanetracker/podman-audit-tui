@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import subprocess
 import threading
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
@@ -484,9 +483,10 @@ def test_from_the_command_line(world: World, monkeypatch: pytest.MonkeyPatch) ->
     assert end.value.code == 2
 
 
-def test_help_names_every_exit_status() -> None:
-    text = subprocess.run(
-        [*cli.self_command(["all", "--help"])], capture_output=True, text=True, check=True
-    ).stdout
+def test_help_names_every_exit_status(run: Run, capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as end:
+        run("--help")
+    assert end.value.code == 0
+    text = capsys.readouterr().out
     for code in (0, 1, 2, 3, 5, 6):
         assert f"\n  {code}  " in text
