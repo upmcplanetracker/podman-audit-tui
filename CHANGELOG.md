@@ -2,6 +2,14 @@
 
 Newest first.
 
+## v1.4.0
+
+- **`podman-audit all`**: all three audits in one report with one exit status, for cron and timers. [How to use it](docs/all.md).
+  - `--compare` says what changed since the last time: containers, ports, networks, and who runs as root.
+  - `--notify` sends that to ntfy or a webhook; `-q` prints nothing on normal days.
+  - `--fail-on-root` and `--json`.
+- `podman-ip-inspector` 1.6.0, `podman-network-audit` 1.6.0 and `inspect-container-users` 1.5.0 can hand their findings to `podman-audit all`. Their own output is the same as before.
+
 ## v1.3.2
 
 - `u` also works for a copy that uv keeps in a folder of your own (`UV_TOOL_DIR`). `--uninstall` already did.

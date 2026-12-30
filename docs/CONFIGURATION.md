@@ -1,12 +1,13 @@
 # Configuration
 
-There is no config file. Everything is in the app, or on the command line.
+Everything is in the app, or on the command line. Only the messages of [`podman-audit all`](all.md) have a settings file.
 
 ## Command line
 
 ```
 podman-audit [--root] [--page ip|network|users] [--save-dir DIR] [--hostname] [--autosave] [--no-update-check]
 podman-audit [--root] ip|network|users [options of that script]
+podman-audit [--root] all [--compare] [--fail-on-root[=any]] [--json] [--notify] [-q]
 podman-audit [--root] --uninstall [--yes]
 ```
 
@@ -67,7 +68,7 @@ It has to run as the user the copy belongs to: if the app runs as root, restart 
 
 A copy that belongs to root, such as one in `/usr/local/bin`: `podman-audit --root --uninstall`.
 
-Saved reports, containers, and the packages from apt or dnf stay. If bash still looks for it at the old place, run `hash -r`.
+Saved reports, `~/.config/podman-audit`, `~/.local/state/podman-audit`, containers, and the packages from apt or dnf stay. If bash still looks for it at the old place, run `hash -r`.
 
 Before v1.3.0 there is no `--uninstall`: use the command from the table, or delete those files.
 
@@ -77,7 +78,7 @@ Before v1.3.0 there is no `--uninstall`: use the command from the table, or dele
 
 ```bash
 sudo apt install python3-venv jq bsdextrautils perl
-curl -L https://github.com/upmcplanetracker/podman-audit-tui/archive/refs/tags/v1.3.2.tar.gz |
+curl -L https://github.com/upmcplanetracker/podman-audit-tui/archive/refs/tags/v1.4.0.tar.gz |
   tar xz -C ~/bin --strip-components=1 --wildcards '*/podman-audit' '*/podman_audit'
 podman-audit
 ```
@@ -151,5 +152,7 @@ REAL_PODMAN=1 pytest tests/app/test_real_podman.py                      # the ap
 A release is what `u` finds, so after merging: raise the version (also in the download command above), then `gh release create vX.Y.Z`.
 
 The app sets `PODMAN_AUDIT_PROGRESS` to a file, and the scripts write `DONE TOTAL ACTIVITY` to it at every step. Without the variable they write nothing.
+
+In the same way, `podman-audit all` sets `PODMAN_AUDIT_FACTS`, and the scripts write their findings there. The format is at the top of `podman_audit/facts.py`.
 
 Flags are listed in `podman_audit/tools.py`; the app draws the checkboxes from that list, and a test compares it with each script's `--help`. After changing dependencies, run the `uv pip compile` commands at the top of `requirements.txt` and `requirements-dev.txt`.

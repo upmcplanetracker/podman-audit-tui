@@ -36,4 +36,10 @@
 ## v1.3.2
 
 - [x] Audit: docs, uv in a folder of your own, characters that reverse text
-- [ ] Merge, then release v1.3.2
+- [x] Merged; not released on its own, part of v1.4.0
+
+## v1.4.0
+
+- [x] `podman-audit all`: one report, one exit status
+- [x] `--compare`, `--json`, `--notify`
+- [ ] Merge, then release v1.4.0

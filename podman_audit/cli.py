@@ -18,6 +18,7 @@ examples:
   podman-audit ip -m -u             tree of networks with IPv4 usage
   podman-audit network caddy plex   what two containers listen on
   podman-audit users -q             who runs as root, summary only
+  podman-audit all                  everything in one report; also for cron
   podman-audit --root network       the same for the containers of root
   podman-audit ip --help            options of one script
 """
@@ -43,7 +44,10 @@ def _parser() -> argparse.ArgumentParser:
         "--no-update-check", action="store_true", help="do not look for a new version at the start"
     )
     parser.add_argument(
-        "script", nargs="?", choices=[*BY_KEY], help="run this script instead of the app"
+        "script",
+        nargs="?",
+        choices=[*BY_KEY, "all"],
+        help="run this script, or all three, instead of the app",
     )
     parser.add_argument("args", nargs=argparse.REMAINDER, help="options of that script")
     return parser
@@ -106,6 +110,10 @@ def main(argv: Sequence[str] | None = None) -> None:
         from podman_audit.uninstall import uninstall  # noqa: PLC0415 - rarely needed
 
         raise SystemExit(uninstall(options.yes))
+    if options.script == "all":
+        from podman_audit.audit_all import main as audit_all  # noqa: PLC0415 - rarely needed
+
+        raise SystemExit(audit_all(options.args, identity))
     if options.script:
         run_script(BY_KEY[options.script], options.args)
     _open_app(identity, options)

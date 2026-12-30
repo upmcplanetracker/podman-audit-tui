@@ -57,3 +57,10 @@ So: a Python package (`podman_audit`) ships the scripts unchanged in behaviour. 
 
 - **`--uninstall` undoes the way it was installed**: pipx or uv remove what they put there; in a folder only the launcher, the package and `.podman-audit-*` go, by name, plus links to the launcher in the PATH. A git checkout is left to its owner.
 - It lists what goes and asks. Without a terminal it needs `--yes`.
+
+## 8. v1.4.0: `podman-audit all`
+
+- **Findings come from the scripts as data**, not from reading their output: they append tab-separated lines to a file named in `PODMAN_AUDIT_FACTS`, the same way as the progress. No new flags, and the output stays as it is (tested).
+- **A change must mean something.** Addresses, random ports and root during a health check are left out, and what could not be checked keeps its last known state. An alert that cries wolf gets turned off.
+- **Remember last.** The report for the next comparison is written after the message was sent.
+- Settings of the messages are the same three as in the Firewalla scripts.

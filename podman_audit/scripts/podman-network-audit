@@ -31,7 +31,7 @@ set -uo pipefail
 # Byte-wise sorting and matching, independent of the caller's locale.
 export LC_ALL=C
 
-readonly VERSION="1.5.2"
+readonly VERSION="1.6.0"
 readonly PODMAN="${PODMAN:-podman}"
 readonly PROC="${PODMAN_AUDIT_PROC:-/proc}"
 readonly PODMAN_TIMEOUT="${PODMAN_AUDIT_TIMEOUT:-30}"
@@ -150,6 +150,17 @@ unset PODMAN_AUDIT_PROGRESS
 app_progress() {
     [[ -n "$APP_PROGRESS" && -f "$APP_PROGRESS" ]] || return 0
     { printf '%s %s %s\n' "$1" "$2" "$3" > "$APP_PROGRESS"; } 2>/dev/null || true
+}
+
+# `podman-audit all` names a file here, and gets the findings of this script in it: one per
+# line, tab-separated. See podman_audit/facts.py for the format. Nothing else changes.
+APP_FACTS="${PODMAN_AUDIT_FACTS:-}"
+unset PODMAN_AUDIT_FACTS
+# Usage: app_fact kind value...
+app_fact() {
+    [[ -n "$APP_FACTS" ]] || return 0
+    local IFS=$'\t'
+    printf '%s\n' "${*//[$'\t\n']/ }" >> "$APP_FACTS" || die "could not write the findings to $APP_FACTS"
 }
 
 # pm ARG... — run podman with a time limit, so a wedged storage or container
@@ -434,11 +445,13 @@ parse_port_map() {
 #   LABELS_PLAIN   listener labels without color codes (for width math)
 #   LABELS_COLOR   the same labels with color codes
 #   DEAD_PORTS     number of published ports nothing listens on
+#   FACT_PORTS     "port/proto|scope|address|published on" for each of the labels
 audit_container() {
     local pid=$1 sockets rc
     AUDIT_STATUS=""
     LABELS_PLAIN=()
     LABELS_COLOR=()
+    FACT_PORTS=()
     DEAD_PORTS=0
 
     sockets=$(list_sockets "$pid")
@@ -480,6 +493,7 @@ audit_container() {
         key="$port/$proto"
         listening[$key]=1
         [[ -n ${PORT_MAP[$key]:-} ]] && text+="->${PORT_MAP[$key]}"
+        FACT_PORTS+=("$key|$ADDR_SCOPE|$ADDR_TEXT|${PORT_MAP[$key]:-}")
         # Zero-padded port first so a plain sort orders by port number.
         printf -v text '%05d %s %s %s' "$port" "$proto" "$ADDR_SCOPE" "$text"
         rows+=("$text")
@@ -503,6 +517,7 @@ audit_container() {
         [[ $key =~ ^([1-9][0-9]*)/(tcp|udp)$ ]] || continue    # no other protocol is read
         [[ -n ${listening[$key]:-} ]] && continue
         DEAD_PORTS=$((DEAD_PORTS + 1))
+        FACT_PORTS+=("$key|dead||${PORT_MAP[$key]}")
         printf -v text '%05d %s dead %s' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "$key->${PORT_MAP[$key]} (no listener)"
         rows+=("$text")
     done
@@ -620,6 +635,7 @@ if ((${#TARGETS[@]} == 0)); then
     for id in "${ps_ids[@]}"; do
         [[ -n ${ID_TO_NAME[$id]+set} ]] && continue
         warn "container ${PS_NAME[$id]:-${id:0:12}} stopped before it could be inspected; not audited"
+        app_fact incomplete "${PS_NAME[$id]:-${id:0:12}}"
         incomplete_count=$((incomplete_count + 1))
     done
 fi
@@ -805,8 +821,12 @@ for i in "${selected[@]}"; do
         esac
     fi
 
+    app_fact sockets "${c_name[i]}" "$AUDIT_STATUS" "${c_display_mode[i]}"
     case $AUDIT_STATUS in
-        dual | v6 | v4 | loopback | none) dead_count=$((dead_count + DEAD_PORTS)) ;;
+        dual | v6 | v4 | loopback | none)
+            dead_count=$((dead_count + DEAD_PORTS))
+            for fact in "${FACT_PORTS[@]}"; do app_fact port "${c_name[i]}" "$fact"; done
+            ;;
     esac
     case $AUDIT_STATUS in
         dual) symbol="D" color=$C_PURPLE; dual_count=$((dual_count + 1)) ;;

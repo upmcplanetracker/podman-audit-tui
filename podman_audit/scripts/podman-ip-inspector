@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-readonly VERSION="1.5.1"
+readonly VERSION="1.6.0"
 
 # ---------- Usage ----------
 usage() {
@@ -269,6 +269,11 @@ app_progress() {
     [[ -n "$APP_PROGRESS" && -f "$APP_PROGRESS" ]] || return 0
     { printf '%s %s %s\n' "$1" "$2" "$3" > "$APP_PROGRESS"; } 2>/dev/null || true
 }
+
+# `podman-audit all` names a file here, and gets the findings of this script in it: one per
+# line, tab-separated. See podman_audit/facts.py for the format. Nothing else changes.
+APP_FACTS="${PODMAN_AUDIT_FACTS:-}"
+unset PODMAN_AUDIT_FACTS
 
 # Podman call within load_snapshot: hides stderr except on the last attempt.
 # (Not `2>/dev/stderr`: reopening that path truncates a log file and fails
@@ -727,6 +732,16 @@ colorize() {
     fi
 }
 
+# Networks, who is on them, and containers that were missing. Filters do not apply.
+write_facts() {
+    printf '%s\n' "$inspect_json" | jq -r --arg missing "$missing_containers" "$JQ_HELPERS"'
+        (.[] | .name as $net
+         | (["network", $net, .driver // "unknown", (if .internal then "internal" else "" end)] + subnet_list),
+           (.containers // {} | .[] | ["address", $net, .name // "?", container_ips(.)])),
+        ($missing | split("\n")[] | select(. != "") | ["incomplete", split(" on ")[0]])
+        | map(gsub("[\t\n\\\\]"; " ")) | join("\t")' >> "$APP_FACTS"
+}
+
 # ---------- Main output ----------
 # Every section is built before anything is printed, so a failure produces an
 # error instead of half a report.
@@ -768,6 +783,10 @@ duplicate_output=$(check_duplicate_subnets) || die "$RENDER_ERROR"
 overlap_output=$(check_overlapping_subnets) || die "$RENDER_ERROR"
 [[ -n "$overlap_output" ]] && report+="$overlap_output"$'\n'
 
+if [[ -n "$APP_FACTS" ]]; then
+    write_facts && printf '%s%s' "$duplicate_output" "$overlap_output" \
+        | sed -n 's/^   - /warning\t/p' >> "$APP_FACTS" || die "could not write the findings to $APP_FACTS"
+fi
 printf '%s' "$report" || die "could not write the report to standard output"
 # With several -c, the report shows the ones that were found.
 unmatched=$(unmatched_containers) || die "$RENDER_ERROR"

@@ -432,6 +432,27 @@ run_suite() {
     TEST_COLUMNS=08 run --no-color v4only
     expect_rc 0 "zero-padded COLUMNS does not crash (octal)"
 
+    # ── Findings for `podman-audit all` ──
+    local plain facts="$WORK/facts"
+    FAKE_INSPECT="$WORK/inspect.txt" run --no-color
+    plain=$OUT
+    : >"$facts"
+    PODMAN_AUDIT_FACTS="$facts" FAKE_INSPECT="$WORK/inspect.txt" run --no-color
+    expect_rc 4 "findings: same exit status"
+    [[ $OUT == "$plain" ]] && pass || fail "findings: same output"
+    OUT=$(sed 's/\t/ /g' "$facts")
+    expect_line '^sockets dual dual bridge$' "findings: status"
+    expect_line '^port dual 80/tcp[|]any4[|]0\.0\.0\.0[|]8080$' "findings: published port"
+    expect_line '^port dual 80/tcp[|]any6[|]\[::\][|]8080$' "findings: the same port over IPv6"
+    expect_line '^port loopback 9000/tcp[|]lo[|]127\.0\.0\.1[|]$' "findings: loopback"
+    expect_line '^port dns 53/udp[|]any4[|]' "findings: UDP"
+    expect_line '^port dns 53/tcp[|]dead[|][|]53$' "findings: nothing listens"
+    expect_line '^sockets denied denied bridge$' "findings: denied"
+    expect_line '^sockets a-joiner shared container:dual$' "findings: shared"
+    [[ $OUT != *"port denied"* && $OUT != *"port a-joiner"* ]] && pass || fail "findings: no ports of what was not read"
+    PODMAN_AUDIT_FACTS="$WORK/none/facts" FAKE_INSPECT="$WORK/inspect.txt" run --no-color
+    expect_rc 1 "findings that cannot be written are an error"
+
     # ── Output ──
     if [[ -w /dev/full ]]; then
         PODMAN="$WORK/podman" PODMAN_AUDIT_PROC="$PROC" FAKE_INSPECT="$WORK/inspect.txt" FAKE_POD_ID="$POD_ID" \

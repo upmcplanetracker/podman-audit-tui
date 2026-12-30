@@ -186,5 +186,28 @@ if command -v perl >/dev/null; then
     rm "$WORK/bin/perl"
 fi
 
+# ── Findings for `podman-audit all` ───────────────────────────
+reset
+jq '. + [{"name":"big","driver":"bridge","internal":true,"containers":{},"subnets":[{"subnet":"10.89.0.0/16"},{"subnet":"fd00::/64"}]}]' \
+    "$STUB/net.json" >"$STUB/n" && mv "$STUB/n" "$STUB/net.json"
+run -m; plain=$OUT
+: >"$WORK/facts"; export PODMAN_AUDIT_FACTS="$WORK/facts"
+run -m -c nginx; rc 0 "findings: exit status as without"
+facts=$(sed 's/\t/|/g' "$WORK/facts")
+has "$facts" '^network\|web\|bridge\|\|10\.89\.0\.0/24$' "findings: network"
+has "$facts" '^network\|big\|bridge\|internal\|10\.89\.0\.0/16\|fd00::/64$' "findings: internal, two subnets"
+has "$facts" '^network\|lan\|macvlan\|$' "findings: network without subnet"
+has "$facts" '^address\|web\|app\|10\.89\.0\.3$' "findings: filters do not apply"
+has "$facts" '^address\|lan\|cam\|$' "findings: container without an address"
+has "$facts" '^warning\|big \(10\.89\.0\.0/16\) contains web' "findings: overlap"
+run -m
+if [[ "$OUT" == "$plain" ]]; then pass; else fail "findings: same output" "$OUT"; fi
+echo 'id9|plex|web' >>"$STUB/ps.txt"; : >"$WORK/facts"
+run -m; rc 3 "findings: incomplete"
+has "$(sed 's/\t/|/g' "$WORK/facts")" '^incomplete\|plex$' "findings: names the missing container"
+export PODMAN_AUDIT_FACTS="$WORK/none/facts"
+reset; run -m; rc 1 "findings that cannot be written are an error"
+unset PODMAN_AUDIT_FACTS
+
 echo "$passes passed, $failures failed"
 ((failures == 0))
