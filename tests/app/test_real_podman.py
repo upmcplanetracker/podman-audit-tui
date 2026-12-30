@@ -17,6 +17,7 @@ from textual.widgets import SelectionList
 from podman_audit import podman
 from podman_audit.app import PodmanAuditApp, Settings
 from podman_audit.privileges import identify
+from podman_audit.report import plain
 
 pytestmark = pytest.mark.skipif(os.environ.get("REAL_PODMAN") != "1", reason="REAL_PODMAN=1 only")
 
@@ -82,7 +83,8 @@ async def test_every_page_runs(containers: None) -> None:
                 await pilot.press("r")
                 while page.result is None:
                     await pilot.pause(0.05)
-                assert expected in page.result.text, page.result.text
+                text = plain(page.result.text)
+                assert expected in text, text
                 assert MEMBER not in page.result.text
                 # users: 4 where podman top cannot see the host's processes (containers in CI)
                 assert page.result.code in ({0, 4} if number == "3" else {0}), page.result.text

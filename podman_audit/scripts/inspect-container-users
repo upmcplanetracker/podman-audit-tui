@@ -61,7 +61,7 @@ fi
 # Constants
 # ---------------------------------------------------------------------------
 readonly PROG="${0##*/}"
-readonly VERSION="1.3.0"
+readonly VERSION="1.4.0"
 readonly PODMAN_TIMEOUT="${ICU_PODMAN_TIMEOUT:-60}"   # seconds per podman call
 readonly PULL_TIMEOUT="${ICU_PULL_TIMEOUT:-600}"       # seconds per podman pull
 readonly MAX_EXTRACT_BYTES=1048576                     # cap per file read from an image
@@ -111,6 +111,8 @@ readonly RE_DROP='(setpriv|gosu|su-exec|s6-setuidgid|s6-applyuidgid|runuser|chps
 QUIET=false
 LOG_TO_FILE=false
 AUTO_PULL=false
+COLOR_MODE=auto         # --color / --no-color
+USE_COLOR=false
 ALL_CONTAINERS=false    # --all: also containers that no unit starts
 FAIL_ON_ROOT=""         # --fail-on-root: "only" or "any"
 LOG_DIR_OPT=""
@@ -188,6 +190,9 @@ Options:
       --fail-on-root   Exit 5 if a container runs only as root
       --fail-on-root=any
                        Exit 5 if a container has any process running as root
+      --color          Use colors even if the output is not a terminal
+      --no-color       Never use colors (the NO_COLOR variable is also honored).
+                       A log file never has colors
   -V, --version        Show the version and exit
   -h, --help           Show this help and exit
 
@@ -257,10 +262,100 @@ log_incomplete() {
     [[ "$LOG_FAILED" == true || ( -n "$LOG_FAIL_FLAG" && -e "$LOG_FAIL_FLAG" ) ]]
 }
 
+# Colors only add to the text: without them, the output is the same.
+readonly C_RED=$'\e[1;31m' C_YELLOW=$'\e[1;33m' C_GREEN=$'\e[1;32m' C_BLUE=$'\e[1;34m'
+readonly C_CYAN=$'\e[36m' C_GRAY=$'\e[2m' C_BOLD=$'\e[1m' C_OFF=$'\e[0m'
+BUCKET=""    # color of the summary section being printed
+
+# Color the lines in PRINTABLE. By now they hold no escape sequences of their own.
+paint() {
+    local i
+    for i in "${!PRINTABLE[@]}"; do
+        paint_line "${PRINTABLE[$i]}"
+        PRINTABLE[i]="$PAINTED"
+    done
+}
+
+# Usage: paint_line text  (sets PAINTED)
+paint_line() {
+    local line="$1" color=""
+    case "$line" in
+        'Running ONLY as root ('*)          BUCKET="$C_RED"; color="$BUCKET" ;;
+        'Running as root + other users ('*) BUCKET="$C_YELLOW"; color="$BUCKET" ;;
+        'Running as non-root ('*)           BUCKET="$C_GREEN"; color="$BUCKET" ;;
+        'Not running / stopped ('*)         BUCKET="$C_BLUE"; color="$BUCKET" ;;
+        'Unknown / check failed ('*)        BUCKET=$'\e[1;36m'; color="$BUCKET" ;;
+        'Not checked, because '*)           BUCKET="$C_BOLD"; color="$C_YELLOW" ;;
+        '  - '*)
+            if [[ -n "$BUCKET" ]]; then
+                paint_entry "${line#  - }"
+                PAINTED="  - $PAINTED"
+                return
+            fi ;;
+        '  (none)'|===*|---------*)         color="$C_GRAY" ;;
+        SUMMARY)                            color="$C_BOLD" ;;
+        'Verdict: RUNNING ONLY AS ROOT'*)   color="$C_RED" ;;
+        'Verdict: RUNNING AS ROOT'*)        color="$C_YELLOW" ;;
+        'Verdict: '*)                       color="$C_GREEN" ;;
+        'Unit: '*|'Container: '*)           color="$C_BOLD" ;;
+        '--- '*|'  -- '*|'    internal setpriv'*) color="$C_CYAN" ;;
+        NOTE:*|'  NOTE:'*|'  WARNING:'*|'(could not'*|'(failed'*|'Failed'*) color="$C_YELLOW" ;;
+        *)
+            # A row of `podman top`: a process running as root
+            [[ "$line" =~ ^(root|0)[[:space:]]+[^[:space:]]+[[:space:]]*$ ]] && color="$C_RED" ;;
+    esac
+    [[ -n "$BUCKET" && "$line" == *' (0):' ]] && color="$C_GRAY"    # nothing to see here
+    PAINTED="$line"
+    [[ -z "$color" || -z "$line" ]] || PAINTED="$color$line$C_OFF"
+}
+
+# Color one container of the summary: its name, then each "key: value" and each
+# "container user->host user". Usage: paint_entry text  (sets PAINTED)
+paint_entry() {
+    local rest="$1" out name piece sep pre pair trail user color self=""
+    name="${rest%% (*}"
+    out="$BUCKET$name$C_OFF"
+    rest="${rest#"$name"}"
+    if [[ "$rest" == *' [root = host user]' ]]; then
+        rest="${rest%' [root = host user]'}"
+        self=" ${C_RED}[root = host user]$C_OFF"
+    fi
+    while [[ -n "$rest" ]]; do
+        piece="${rest%%, *}"
+        sep=""
+        if [[ "$piece" == "$rest" ]]; then
+            rest=""
+        else
+            rest="${rest#*, }"
+            sep=", "
+        fi
+        if [[ "$piece" == *'->'* ]]; then
+            pre="" trail="" pair="$piece"
+            if [[ "$pair" == *'live: '* ]]; then
+                pre="${pair%%live: *}${C_GRAY}live:$C_OFF "
+                pair="${pair#*live: }"
+            fi
+            [[ "$pair" == *')' ]] && trail=')' && pair="${pair%')'}"
+            user="${pair%%->*}"
+            color="$C_GREEN"
+            [[ "$user" == root || "$user" == 0 || "$user" == *'(uid 0)' ]] && color="$C_RED"
+            piece="$pre$color$pair$C_OFF$trail"
+        elif [[ "$piece" == 'mechanism: '* ]]; then
+            piece="${C_GRAY}mechanism:$C_OFF $C_CYAN${piece#mechanism: }$C_OFF"
+        else
+            piece="${piece/unit: /${C_GRAY}unit:$C_OFF }"
+            piece="${piece/image: /${C_GRAY}image:$C_OFF }"
+        fi
+        out+="$piece$sep"
+    done
+    PAINTED="$out$self"
+}
+
 # Print lines to stdout. A failed write (disk full) is reported once and
 # makes the run exit with EXIT_OUTPUT_INCOMPLETE. Works from subshells too.
 emit() {
     printable "$@"
+    [[ "$USE_COLOR" == true ]] && paint
     printf '%s\n' "${PRINTABLE[@]}" 2>/dev/null && return 0
     [[ "$OUT_FAILED" == true || ( -n "$OUT_FAIL_FLAG" && -e "$OUT_FAIL_FLAG" ) ]] && return 0
     OUT_FAILED=true
@@ -296,6 +391,17 @@ status() {
     emit "$@"
 }
 
+# The podman-audit app names a file here, and shows what it says while this script
+# runs: "DONE TOTAL ACTIVITY", rewritten at every step (TOTAL 0: not known yet).
+# Not used on the command line. A failed write costs the display, nothing else.
+APP_PROGRESS="${PODMAN_AUDIT_PROGRESS:-}"
+unset PODMAN_AUDIT_PROGRESS
+# Usage: app_progress done total activity
+app_progress() {
+    [[ -n "$APP_PROGRESS" && -f "$APP_PROGRESS" ]] || return 0
+    { printf '%s %s %s\n' "$1" "$2" "$3" > "$APP_PROGRESS"; } 2>/dev/null || true
+}
+
 # Progress bar: [=====     ] style, redrawn in place on stderr.
 # Usage: progress_bar current total [label]
 progress_bar() {
@@ -308,6 +414,20 @@ progress_bar() {
     bar="$(printf '%*s' "$filled" '' | tr ' ' '=')$(printf '%*s' "$empty" '')"
     printf '\r  [%s] %3d%% (%d/%d) %s\e[K' "$bar" "$pct" "$current" "$total" "$label" >&2
     PROGRESS_SHOWN=true
+}
+
+# Say what is being done, on the terminal (-q) or in the app. Work is counted in
+# units, plus containers without a unit; with -c, in the containers named.
+# Usage: progress activity
+WORK_DONE=0
+WORK_TOTAL=0
+progress_eligible=false
+progress() {
+    [[ "$WORK_DONE" -le "$WORK_TOTAL" ]] || WORK_TOTAL="$WORK_DONE"
+    app_progress "$WORK_DONE" "$WORK_TOTAL" "$1"
+    if [[ "$progress_eligible" == true && "$WORK_TOTAL" -gt 0 ]]; then
+        progress_bar "$WORK_DONE" "$WORK_TOTAL" "$1"
+    fi
 }
 
 # Erase the progress bar line, but only if one was ever drawn.
@@ -1007,6 +1127,7 @@ handle_not_running() {
     if [[ "$rc" -eq 1 ]]; then
         if [[ "$AUTO_PULL" == true ]]; then
             detail "(Image not present locally, pulling...)"
+            progress "${label%% (*}: pulling $image"
             rc=0
             pm_pull "$image" "$RUN_TMP/pull.out" || rc=$?
             detail_block "  " < "$RUN_TMP/pull.out"
@@ -1024,6 +1145,7 @@ handle_not_running() {
         fi
     fi
 
+    progress "${label%% (*}: not running, reading its image"
     image_checks "$image"
     scratch_remove
     stopped_containers+=("$label (image: $image, $reason)")
@@ -1037,6 +1159,8 @@ inspect_running() {
     local err="$RUN_TMP/ctr.err" info cid="" state="" started="" pid="" age recent=""
     local tag_id stale="" top_out top_err pairs display="" state_now
     local root_uid c h uid is_root is_self=false has_root=false has_other=false
+
+    progress "$cname: reading its image"
 
     # Re-read the container now rather than trusting the snapshot: Quadlet
     # recreates a restarted container with a new ID (and, after an
@@ -1094,6 +1218,7 @@ inspect_running() {
         image_checks "${image_id:-$image}"
     fi
 
+    progress "$cname: checking its processes"
     detail "--- Live user (actual running processes: container user -> host user) ---"
     if ! top_out="$(pm top "$cid" user huser 2>"$err")"; then
         top_err="$(<"$err")"
@@ -1180,6 +1305,7 @@ inspect_running() {
         if [[ "$image_ref" == Rootfs=* ]]; then
             PROBE_MECHANISM="not probed (no image)"
         else
+            progress "$cname: runs as root, looking for a privilege drop"
             probe_mechanism "${image_id:-$image}" "$cid"
         fi
         local entry="$cname (unit: $unit, image: ${image:-$image_ref}, live: $display, mechanism: $PROBE_MECHANISM$stale$recent)"
@@ -1222,6 +1348,8 @@ while [[ $# -gt 0 ]]; do
         -l|--log-to-file) LOG_TO_FILE=true ;;
         -p|--pull)        AUTO_PULL=true ;;
         -a|--all)         ALL_CONTAINERS=true ;;
+        --color)          COLOR_MODE=always ;;
+        --no-color)       COLOR_MODE=never ;;
         --fail-on-root)   FAIL_ON_ROOT=only ;;
         --fail-on-root=any) FAIL_ON_ROOT=any ;;
         -V|--version)     echo "inspect-container-users $VERSION"; exit 0 ;;
@@ -1373,6 +1501,11 @@ if [[ ${#container_units[@]} -eq 0 && ${#WANTED[@]} -eq 0 && "$ALL_CONTAINERS" =
     die "no .container or .kube files found (searched: ${searched:-no existing directories})"
 fi
 
+if [[ "$COLOR_MODE" == always ]] \
+        || [[ "$COLOR_MODE" == auto && -t 1 && -z "${NO_COLOR:-}" ]]; then
+    USE_COLOR=true
+fi
+
 if [[ ${#WANTED[@]} -gt 0 ]]; then
     status "Checking only: ${WANTED[*]}"
 fi
@@ -1380,6 +1513,7 @@ status "Found ${#container_units[@]} unit file(s) in: ${searched:-(no existing d
 [[ -n "$LOGFILE" ]] && status "Logging detail to: $LOGFILE"
 status ""
 
+progress "listing containers"
 sweep_work_dirs
 sweep_scratch stale
 load_containers || die "$LOAD_ERR"
@@ -1387,9 +1521,32 @@ load_containers || die "$LOAD_ERR"
 # ---------------------------------------------------------------------------
 # Main loop
 # ---------------------------------------------------------------------------
-total=${#container_units[@]}
-progress_eligible=false
 [[ "$QUIET" == true && -t 2 ]] && progress_eligible=true
+if [[ ${#WANTED[@]} -gt 0 ]]; then
+    WORK_TOTAL=${#IS_WANTED[@]}
+else
+    WORK_TOTAL=${#container_units[@]}
+    if [[ "$ALL_CONTAINERS" == true ]]; then
+        # Which containers have no unit is certain only once all units are read.
+        # The label is right nearly always, and this is only for the display.
+        declare -A services=()
+        for unit in "${container_units[@]}"; do services["${unit%.*}.service"]=1; done
+        for i in "${!PS_NAME[@]}"; do
+            [[ "${PS_HELPER[$i]}" != true && "${PS_STATE[$i]}" != created ]] || continue
+            [[ -n "${PS_UNIT[$i]}" && -n "${services[${PS_UNIT[$i]}]+x}" ]] \
+                || WORK_TOTAL=$((WORK_TOTAL + 1))
+        done
+    fi
+fi
+
+# Count a unit as done. With -c, most units are only skipped over.
+unit_done() {
+    if [[ ${#WANTED[@]} -gt 0 ]]; then
+        WORK_DONE=${#ANSWERED[@]}
+    else
+        WORK_DONE=$((WORK_DONE + 1))
+    fi
+}
 
 # Audit one unit. In pass 1, returns 1 without reporting anything if its
 # container is not running, so the unit is looked at again in pass 2.
@@ -1572,11 +1729,9 @@ containers_without_unit() {
 # been restarting when the snapshot was taken (Quadlet removes and recreates
 # the container), so they are checked against a fresh snapshot in pass 2.
 deferred=()
-audited=0
 for unit in "${container_units[@]}"; do
     if audit_unit 1 "$unit"; then
-        audited=$((audited + 1))
-        [[ "$progress_eligible" == true ]] && progress_bar "$audited" "$total" "${unit%.*}"
+        unit_done
     else
         deferred+=("$unit")
     fi
@@ -1589,14 +1744,13 @@ if [[ ${#deferred[@]} -gt 0 ]]; then
         warn "$LOAD_ERR"
     fi
     for unit in "${deferred[@]}"; do
-        audited=$((audited + 1))
-        [[ "$progress_eligible" == true ]] && progress_bar "$audited" "$total" "${unit%.*}"
         if [[ "$snapshot_ok" == true ]]; then
             audit_unit 2 "$unit"
         else
             log_write "Unit $unit: not running at first; the second container list failed"
             unknown_containers+=("${unit%.*} (not running at first, and listing containers again failed -- re-run)")
         fi
+        unit_done
     done
 fi
 
@@ -1618,8 +1772,13 @@ fi
 if [[ ${#WANTED[@]} -eq 0 && "$ALL_CONTAINERS" == true ]]; then
     mapfile -t unanswered < <(containers_without_unit)
 fi
-for name in "${unanswered[@]}"; do audit_named "$name"; done
+[[ ${#WANTED[@]} -gt 0 ]] || WORK_TOTAL=$((WORK_DONE + ${#unanswered[@]}))
+for name in "${unanswered[@]}"; do
+    audit_named "$name"
+    WORK_DONE=$((WORK_DONE + 1))
+done
 
+progress "writing the summary"
 clear_progress
 
 # ---------------------------------------------------------------------------

@@ -31,7 +31,7 @@ set -uo pipefail
 # Byte-wise sorting and matching, independent of the caller's locale.
 export LC_ALL=C
 
-readonly VERSION="1.5.1"
+readonly VERSION="1.5.2"
 readonly PODMAN="${PODMAN:-podman}"
 readonly PROC="${PODMAN_AUDIT_PROC:-/proc}"
 readonly PODMAN_TIMEOUT="${PODMAN_AUDIT_TIMEOUT:-30}"
@@ -140,6 +140,17 @@ done
 # option and does not need it.
 TIMEOUT_CMD=(timeout --foreground -k 5 "$PODMAN_TIMEOUT")
 timeout --foreground -k 5 5 true 2>/dev/null || TIMEOUT_CMD=(timeout "$PODMAN_TIMEOUT")
+
+# The podman-audit app names a file here, and shows what it says while this script
+# runs: "DONE TOTAL ACTIVITY", rewritten at every step (TOTAL 0: not known yet).
+# Not used on the command line. A failed write costs the display, nothing else.
+APP_PROGRESS="${PODMAN_AUDIT_PROGRESS:-}"
+unset PODMAN_AUDIT_PROGRESS
+# Usage: app_progress done total activity
+app_progress() {
+    [[ -n "$APP_PROGRESS" && -f "$APP_PROGRESS" ]] || return 0
+    { printf '%s %s %s\n' "$1" "$2" "$3" > "$APP_PROGRESS"; } 2>/dev/null || true
+}
 
 # pm ARG... — run podman with a time limit, so a wedged storage or container
 # lock cannot hang the audit.
@@ -546,6 +557,7 @@ command -v "$PODMAN" >/dev/null 2>&1 || die "podman not found (set PODMAN=/path/
 # podman-remote) the PIDs podman reports belong to another machine, and
 # reading them from the local /proc would audit unrelated processes. If podman
 # cannot say, stop rather than assume it is local.
+app_progress 0 0 "asking podman for the running containers"
 remote=$(pm info --format '{{.Host.ServiceIsRemote}}')
 rc=$?
 die_if_timeout "$rc"
@@ -576,6 +588,7 @@ fi
 
 # A container can exit between `ps` and `inspect`; podman then prints the
 # others and returns non-zero. Those containers are reported below.
+app_progress 0 0 "reading the settings of ${#ps_ids[@]} containers"
 inspect_out=$(pm container inspect --format "$INSPECT_FORMAT" "${ps_ids[@]}" 2>/dev/null)
 die_if_timeout "$?"
 if [[ -z $inspect_out ]]; then
@@ -749,7 +762,10 @@ fi
 dual_count=0 v6_count=0 v4_count=0 loopback_count=0 none_count=0
 denied_count=0 hostnet_count=0 shared_count=0 dead_count=0
 
+checked=0
 for i in "${selected[@]}"; do
+    app_progress "$checked" "${#selected[@]}" "${c_name[i]}: reading its sockets"
+    checked=$((checked + 1))
     pid=${c_pid[i]}
     LABELS_PLAIN=() LABELS_COLOR=()
 

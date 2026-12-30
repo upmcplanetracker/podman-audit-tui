@@ -39,6 +39,7 @@ class Flag:
     value: Value = Value.NONE
     placeholder: str = ""
     excludes: tuple[str, ...] = ()  # flags that are unticked when this one is ticked
+    members: tuple[str, ...] = ()  # flags this one stands for: they are ticked together
     ticked: bool = False  # state when the app starts
 
 
@@ -74,6 +75,8 @@ COLOR = (
     Flag("no-color", "--no-color", "no colors", "--no-color", excludes=("color",)),
 )
 
+EXTRA = ("driver", "gateway", "dns", "internal", "mac")
+
 TOOLS: tuple[Tool, ...] = (
     Tool(
         key="ip",
@@ -88,7 +91,7 @@ TOOLS: tuple[Tool, ...] = (
             Flag("dns", "--dns", "DNS column", "--dns"),
             Flag("internal", "--internal", "internal column", "--internal"),
             Flag("mac", "--mac", "MAC addresses", "--mac"),
-            Flag("all-extra", "-a, --all-extra", "all five columns", "-a"),
+            Flag("all-extra", "-a, --all-extra", "all five columns", "-a", members=EXTRA),
             *COLOR,
             Flag("network", "-n, --network", "only this network", "-n", Value.NETWORK),
         ),
@@ -127,6 +130,7 @@ TOOLS: tuple[Tool, ...] = (
             Flag("log", "-l, --log-to-file", "own log file", "-l"),
             Flag("pull", "-p, --pull", "pull missing images", "-p"),
             Flag("all", "-a, --all", "also without a unit", "-a", ticked=True),
+            *COLOR,
             Flag(
                 "fail-root",
                 "--fail-on-root",
@@ -198,8 +202,9 @@ def build_args(
     """
     args: list[str] = []
     positional: list[str] = []
+    implied = {key for flag in tool.flags if flag.key in ticked for key in flag.members}
     for flag in tool.flags:
-        if flag.key not in ticked:
+        if flag.key not in ticked or flag.key in implied:
             continue
         value = ticked[flag.key].strip()
         if flag.value is Value.NONE:

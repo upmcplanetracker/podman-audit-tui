@@ -18,7 +18,7 @@ sudo apt install pipx jq bsdextrautils perl     # Fedora: sudo dnf install pipx 
 pipx install git+https://github.com/upmcplanetracker/podman-audit-tui
 ```
 
-Update with `pipx upgrade podman-audit-tui`. Needs Python 3.12 or newer.
+No pipx? [Put it in any folder](docs/CONFIGURATION.md#without-pipx-any-folder-also-on-your-path), also directly on your PATH. To update, press `u` in the app: it shows what changes before it installs anything. Needs Python 3.12 or newer.
 
 ## Use
 
@@ -29,12 +29,12 @@ podman-audit network caddy plex
 podman-audit users -q
 ```
 
-In the app: tick containers and options, press `r` to run, then `c` to copy, `s` to save or `p` for a plain view to select from. `?` shows instructions. It runs as you; **Restart as root** goes through sudo, and **Restart rootless** goes back.
+In the app: tick containers and options, press `r` to run (`x` stops), then `c` to copy, `s` to save or `p` for a plain view to select from. While it runs you see what it is working on and how long it will take. `?` shows instructions. It runs as you; **Restart as root** goes through sudo, and **Restart rootless** goes back.
 
 ## Docs
 
 - Instructions: [IP addresses](podman_audit/instructions/ip.md), [Listening ports](podman_audit/instructions/network.md), [Users and root](podman_audit/instructions/users.md)
-- [Configuration](docs/CONFIGURATION.md): saving, copying, root, keys, moving from the old scripts
+- [Configuration](docs/CONFIGURATION.md): keys, saving, copying, updating, root, use without pipx, moving from the old scripts
 - Full references: [ip](docs/ip.md), [network](docs/network.md), [users](docs/users.md)
 - [Security](SECURITY.md), [Changelog](CHANGELOG.md)
 

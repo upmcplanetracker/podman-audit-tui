@@ -8,11 +8,12 @@ Finds your Quadlet units (`.container` and `.kube`) and shows which users their 
 2. **Options**:
    - `--quiet`: only the summary. Good for a first look; the full detail is long.
    - `--all`: also check containers that no Quadlet unit starts (compose, by hand).
+   - `--color`: red is root, green is not, yellow is both.
    - `--pull`: download missing images of stopped units, to look inside them.
    - `--log-to-file`, `--log-dir`: the script's own detailed log, besides what you save here.
    - `--fail-on-root`: only changes the exit status, for use in scripts.
    - `quadlet_dir`: look for units in these folders only.
-3. Press **Run** (`r`). A full run takes a while: every image is looked into.
+3. Press **Run** (`r`). A full run takes a while, because every image is looked into. The line above the output shows how far it is.
 
 Without the app: `podman-audit users -q`
 

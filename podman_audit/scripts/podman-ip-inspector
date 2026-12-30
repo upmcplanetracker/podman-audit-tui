@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-readonly VERSION="1.5.0"
+readonly VERSION="1.5.1"
 
 # ---------- Usage ----------
 usage() {
@@ -259,6 +259,17 @@ JQ_HELPERS='
 # that are absent from the network data).
 readonly SNAPSHOT_ATTEMPTS=3
 
+# The podman-audit app names a file here, and shows what it says while this script
+# runs: "DONE TOTAL ACTIVITY", rewritten at every step (TOTAL 0: not known yet).
+# Not used on the command line. A failed write costs the display, nothing else.
+APP_PROGRESS="${PODMAN_AUDIT_PROGRESS:-}"
+unset PODMAN_AUDIT_PROGRESS
+# Usage: app_progress done total activity
+app_progress() {
+    [[ -n "$APP_PROGRESS" && -f "$APP_PROGRESS" ]] || return 0
+    { printf '%s %s %s\n' "$1" "$2" "$3" > "$APP_PROGRESS"; } 2>/dev/null || true
+}
+
 # Podman call within load_snapshot: hides stderr except on the last attempt.
 # (Not `2>/dev/stderr`: reopening that path truncates a log file and fails
 # when stderr is a socket, as under systemd.)
@@ -301,13 +312,16 @@ find_missing_containers() {
 }
 
 load_snapshot() {
-    local attempt out rc
+    local attempt out rc again
     for ((attempt = 1; attempt <= SNAPSHOT_ATTEMPTS; attempt++)); do
         (( attempt > 1 )) && sleep 0.5
         # Capture via $() (not `< <(...)`) so a podman failure isn't mistaken
         # for "no networks".
         rc=0
         missing_containers=""
+        again=""
+        (( attempt > 1 )) && again=" again, something changed meanwhile"
+        app_progress 0 4 "listing networks$again"
         out=$(snapshot_pm network ls -q) || rc=$?
         if (( rc == 0 )); then
             networks=()
@@ -316,10 +330,12 @@ load_snapshot() {
                 inspect_json='[]'
                 return 0
             fi
+            app_progress 1 4 "reading ${#networks[@]} networks$again"
             inspect_json=$(snapshot_pm network inspect -- "${networks[@]}") || rc=$?
         fi
         if (( rc == 0 )); then
             check_schema
+            app_progress 2 4 "listing containers$again"
             out=$(snapshot_pm ps --no-trunc --format '{{.ID}}|{{.Names}}|{{.Networks}}') || rc=$?
         fi
         # Timed out: podman is wedged, so retrying only triples the wait.
@@ -716,6 +732,7 @@ colorize() {
 # error instead of half a report.
 readonly RENDER_ERROR="could not process podman's network data (see error above)"
 report=""
+app_progress 3 4 "putting the report together"
 if [[ "$tree_mode" == true ]]; then
     tree_output=$(print_tree) || die "$RENDER_ERROR"
     if [[ -z "$tree_output" ]]; then

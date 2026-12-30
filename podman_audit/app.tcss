@@ -24,6 +24,9 @@ WebLink:focus { text-style: bold reverse; }
 
 TabbedContent, ContentSwitcher { height: 1fr; }
 TabPane { padding: 0; }
+Tab { color: $foreground 80%; padding: 0 2; border-right: solid $foreground 40%; }
+Tab.-active { text-style: bold; }
+Tab:last-child { border-right: none; }
 
 ToolPage { layout: vertical; }
 ToolPage .settings { height: auto; max-height: 50%; padding: 0 1; }
@@ -62,19 +65,32 @@ ToolPage #status { width: 1fr; color: $text-muted; }
 ToolPage #status.good { color: $text-success; }
 ToolPage #status.warn { color: $text-warning; }
 ToolPage #status.bad { color: $text-error; }
+ToolPage #progress { height: 2; padding: 0 1; display: none; }
+Button.off { opacity: 45%; }
 ToolPage #command { color: $text-muted; padding: 0 1; height: auto; max-height: 2; }
 ToolPage #output { height: 1fr; padding: 0 1; overflow: auto auto; }
 ToolPage #text { width: auto; min-width: 100%; height: auto; text-wrap: nowrap; }
 ToolPage #text.wrap { width: 100%; text-wrap: wrap; }
 
-InstructionsScreen { align: center middle; }
-InstructionsScreen > Vertical {
+InstructionsScreen, UpdateScreen { align: center middle; }
+InstructionsScreen > Vertical, UpdateScreen > Vertical {
     width: 90%;
     max-width: 110;
     height: 90%;
     border: round $primary;
     background: $surface;
 }
-InstructionsScreen VerticalScroll { height: 1fr; padding: 0 1; }
-InstructionsScreen .row { height: 1; padding: 0 1; }
-InstructionsScreen .row > * { margin-right: 2; }
+InstructionsScreen VerticalScroll, UpdateScreen VerticalScroll { height: 1fr; padding: 0 1; }
+InstructionsScreen .row, UpdateScreen .row { height: 1; padding: 0 1; }
+InstructionsScreen .row > *, UpdateScreen .row > * { margin-right: 2; }
+UpdateScreen #headline { padding: 0 1 1 1; text-style: bold; }
+
+/* The keys at the bottom: one row, or two if one is too short. */
+KeyBar { dock: bottom; height: 1; layout: horizontal; background: $footer-background; }
+KeyBar Horizontal { width: auto; height: 1; }
+.-narrow KeyBar, .-medium KeyBar { height: 2; layout: vertical; }
+Key { width: auto; padding: 0 1; pointer: pointer; }
+Key:hover { background: $block-hover-background; }
+Key.on { background: $primary; color: $text; text-style: bold; }
+Key.off { opacity: 45%; }
+Key.flash { background: $warning; color: $text; text-style: bold; opacity: 100%; }

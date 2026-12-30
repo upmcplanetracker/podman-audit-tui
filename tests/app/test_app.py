@@ -11,18 +11,20 @@ import pytest
 from textual.pilot import Pilot
 from textual.widgets import Button, Checkbox, Input, Select, SelectionList, Static, TabbedContent
 
-from podman_audit import GITHUB_URL, clipboard
+from podman_audit import GITHUB_URL, clipboard, update
 from podman_audit.app import (
-    InstructionsScreen,
     PodmanAuditApp,
-    SwitchUser,
+    Restart,
     ToolPage,
     computer_name,
+    install,
 )
+from podman_audit.screens import InstructionsScreen, UpdateScreen
 from podman_audit.tools import TOOLS
+from podman_audit.widgets import Key
 
 SIZE = (120, 45)
-AppPilot = Pilot[SwitchUser]
+AppPilot = Pilot[Restart]
 
 
 async def until(pilot: AppPilot, condition: Callable[[], bool]) -> None:
@@ -48,6 +50,16 @@ async def run(pilot: AppPilot, page: ToolPage) -> str:
     await until(pilot, lambda: page.result is not None)
     assert page.result
     return page.result.text
+
+
+def said(app: PodmanAuditApp) -> list[str]:
+    """The messages at the bottom right."""
+    return [note.message for note in app._notifications]
+
+
+def key(app: PodmanAuditApp, action: str) -> Key:
+    """A key in the bar at the bottom."""
+    return next(key for key in app.query(Key) if key.action == action)
 
 
 def shown(page: ToolPage, ident: str) -> str:
@@ -233,12 +245,13 @@ async def test_stop(app: PodmanAuditApp, script: Path, tmp_path: Path) -> None:
         page.query_one("#autosave", Checkbox).value = True
         await pilot.press("r")
         await until(pilot, lambda: "begin" in shown(page, "#text"))
-        assert page.query_one("#run", Button).disabled
+        assert page.query_one("#run", Button).has_class("off")
         await pilot.click("#page-ip #stop")
         await until(pilot, lambda: page.result is not None)
         assert "stopped, output is incomplete" in shown(page, "#status")
         assert (tmp_path / "cleaned").exists()
-        assert not page.query_one("#run", Button).disabled
+        assert not page.query_one("#run", Button).has_class("off")
+        assert str(page.query_one("#stop", Button).label) == "Stop"
         assert not [*app.identity.user.home.iterdir()]  # half a report is not autosaved
 
 
@@ -342,6 +355,236 @@ async def test_no_restart_while_running(app: PodmanAuditApp, script: Path) -> No
         assert app.return_value is None
         page.stop()
         await until(pilot, lambda: not page.running)
+
+
+BLOCK = "echo begin; while [ ! -e {} ]; do sleep 0.05; done; echo end"
+
+
+async def test_busy(app: PodmanAuditApp, script: Path, tmp_path: Path, copied: list[str]) -> None:
+    script.write_text(BLOCK.format(tmp_path / "go"))
+    blocked = ("run", "copy_all", "save", "plain_view", "update")
+    async with app.run_test(size=SIZE) as pilot:
+        page = await ready(pilot)
+        assert key(app, "stop").has_class("off")
+        assert key(app, "save").has_class("off")  # nothing to save yet
+        assert not key(app, "run").has_class("off")
+        await pilot.press("x", "s")
+        await pilot.pause()
+        assert said(app) == ["Nothing is running", "Nothing here yet, press Run (r) first"]
+
+        await pilot.press("r")
+        await until(pilot, lambda: "begin" in shown(page, "#text"))
+        assert not key(app, "stop").has_class("off")
+        for action in blocked:
+            assert key(app, action).has_class("off"), action
+            app._answered = ("", 0)
+            await pilot.press(key(app, action).key)
+            await pilot.pause()
+            assert said(app)[-1] == "Busy, try again when the job is done", action
+        assert app.screen is app.screen_stack[0]
+        count = len(said(app))
+        await pilot.click("#page-ip #save")  # the buttons answer too, but not twice in a row
+        assert len(said(app)) == count
+        app._answered = ("", 0)
+        await pilot.click("#page-ip #copy_all")
+        await pilot.pause()
+        assert len(said(app)) == count + 1
+        assert copied == []
+
+        # Another page can run its own job, but nothing may take the terminal away from this one.
+        await pilot.press("2")
+        await pilot.pause()
+        assert not key(app, "run").has_class("off")
+        await pilot.press("p")
+        await pilot.pause()
+        assert said(app)[-1] == "Busy, try again when the job on IP addresses is done"
+        await pilot.press("1")
+
+        (tmp_path / "go").touch()
+        await until(pilot, lambda: page.result is not None)
+        for action in blocked:
+            assert not key(app, action).has_class("off"), action
+        assert key(app, "stop").has_class("off")
+
+
+async def test_clock_and_progress(app: PodmanAuditApp, script: Path, tmp_path: Path) -> None:
+    step = 'echo "3 10 web: reading its image" > "$PODMAN_AUDIT_PROGRESS"\n'
+    script.write_text(step + BLOCK.format(tmp_path / "go"))
+    async with app.run_test(size=SIZE) as pilot:
+        page = await ready(pilot)
+        line = page.query_one("#progress", Static)
+        assert not line.display
+        await pilot.press("r")
+        await until(pilot, lambda: "30%  3 of 10" in shown(page, "#progress"))
+        assert line.display
+        assert "Now: web: reading its image" in shown(page, "#progress")
+        await until(pilot, lambda: shown(page, "#status") == "Running 0:01")
+        assert page.query_one("#output").size.height > 5
+        (tmp_path / "go").touch()
+        await until(pilot, lambda: page.result is not None)
+        assert not line.display
+        assert "Exit 0" in shown(page, "#status")
+
+
+async def test_progress_file_is_removed(app: PodmanAuditApp, script: Path) -> None:
+    script.write_text('echo "$PODMAN_AUDIT_PROGRESS"\n')
+    async with app.run_test(size=SIZE) as pilot:
+        path = Path((await run(pilot, await ready(pilot))).strip())
+        assert path.name.startswith("podman-audit-")
+        assert not path.exists()
+
+
+async def test_long_output_ends_at_the_top(app: PodmanAuditApp, script: Path) -> None:
+    script.write_text("for i in 1 2 3 4; do seq 100; sleep 0.3; done\n")
+    async with app.run_test(size=SIZE) as pilot:
+        page = await ready(pilot)
+        output = page.query_one("#output")
+        await pilot.press("r")
+        await until(pilot, lambda: output.scroll_y > 50)  # follows while running
+        await until(pilot, lambda: page.result is not None)
+        await pilot.pause(0.3)
+        assert output.scroll_y == 0
+
+
+async def test_keys_flash(app: PodmanAuditApp) -> None:
+    async with app.run_test(size=SIZE) as pilot:
+        await ready(pilot)
+        await pilot.press("f5")
+        assert key(app, "refresh").has_class("flash")
+        await until(pilot, lambda: not key(app, "refresh").has_class("flash"))
+        await pilot.click(key(app, "refresh"))  # a click is the same as the key
+        await until(pilot, lambda: key(app, "refresh").has_class("flash"))
+
+
+async def test_options_key_shows_the_state(app: PodmanAuditApp) -> None:
+    async with app.run_test(size=SIZE) as pilot:
+        page = await ready(pilot)
+        assert key(app, "options").has_class("on")
+        await pilot.press("o")
+        assert not page.query_one(".settings").display
+        assert not key(app, "options").has_class("on")
+        await pilot.press("2")  # every page has its own
+        await pilot.pause()
+        assert key(app, "options").has_class("on")
+
+
+async def test_refresh_says_what_it_found(app: PodmanAuditApp, stub: Path) -> None:
+    async with app.run_test(size=SIZE) as pilot:
+        await ready(pilot)
+        assert said(app) == []  # not at the start
+        await pilot.press("f5")
+        await until(pilot, lambda: bool(said(app)))
+        assert said(app)[-1] == "Refreshed: 4 containers, nothing new"
+        (stub / "ps").write_text((stub / "ps").read_text().replace("1|web|", "9|new|"))
+        await pilot.press("f5")
+        await until(pilot, lambda: len(said(app)) > 1)
+        assert said(app)[-1] == "Refreshed: 4 containers, new: new; gone: web"
+
+
+async def test_all_extra_follows_its_five(app: PodmanAuditApp) -> None:
+    five = ("driver", "gateway", "dns", "internal", "mac")
+    async with app.run_test(size=SIZE) as pilot:
+        page = await ready(pilot)
+
+        def boxes() -> list[bool]:
+            return [page.query_one(f"#flag-{name}", Checkbox).value for name in five]
+
+        await pilot.click("#page-ip #flag-all-extra")
+        await pilot.pause()
+        assert boxes() == [True] * 5
+        assert shown(page, "#command") == "$ podman-audit ip -a --color"
+        await pilot.click("#page-ip #flag-dns")
+        await pilot.pause()
+        assert not page.query_one("#flag-all-extra", Checkbox).value
+        assert boxes() == [True, True, False, True, True]
+        assert shown(page, "#command") == "$ podman-audit ip -d -g --internal --mac --color"
+        await pilot.click("#page-ip #flag-dns")
+        await pilot.pause()
+        assert page.query_one("#flag-all-extra", Checkbox).value
+        await pilot.click("#page-ip #flag-all-extra")
+        await pilot.pause()
+        assert boxes() == [False] * 5
+
+
+def offer(monkeypatch: pytest.MonkeyPatch, version: tuple[int, int, int], **files: str) -> None:
+    """Pretend that GitHub has this release."""
+    text = f"## v{'.'.join(map(str, version))}\n\nNews here.\n"
+    release = update.Release(version, {**update.installed_files(), **files}, text, b"")
+    monkeypatch.setattr(update, "latest", lambda: release)
+    monkeypatch.setattr(update, "make_plan", lambda _: update.Plan((("true",),)))
+
+
+async def headline(app: PodmanAuditApp, pilot: AppPilot) -> str:
+    """Open the update window and return its first line once GitHub has answered."""
+    await pilot.press("u")
+    await pilot.pause()
+    assert isinstance(app.screen, UpdateScreen)
+    line = app.screen.query_one("#headline", Static)
+    await until(pilot, lambda: "Asking" not in str(line.render()))
+    return str(line.render())
+
+
+async def test_update(app: PodmanAuditApp, monkeypatch: pytest.MonkeyPatch) -> None:
+    offer(monkeypatch, (99, 0, 0), extra="added line\n")
+    async with app.run_test(size=SIZE) as pilot:
+        await ready(pilot)
+        assert "→ 99.0.0" in await headline(app, pilot)
+        assert "News here." in str(app.screen.query_one("#news", Static).render())
+        assert "+added line" in str(app.screen.query_one("#diff", Static).render())
+        await pilot.click("#install")
+        await until(pilot, lambda: bool(said(app)))
+        assert said(app) == ["Not possible in this terminal"]  # there is none in a test
+
+
+async def test_update_when_there_is_none(
+    app: PodmanAuditApp, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with app.run_test(size=SIZE) as pilot:
+        await ready(pilot)
+        offer(monkeypatch, update.INSTALLED)
+        assert "Up to date" in await headline(app, pilot)
+        assert app.screen.query_one("#install", Button).disabled
+        await pilot.press("escape")
+        offer(monkeypatch, update.INSTALLED, extra="x\n")
+        assert "differs" in await headline(app, pilot)
+        assert app.screen.query_one("#install", Button).disabled
+        await pilot.press("escape")
+        offer(monkeypatch, (0, 1, 0))
+        assert "older" in await headline(app, pilot)
+        await pilot.press("escape")
+
+        def fail() -> update.Release:
+            raise update.UpdateError("cannot reach GitHub: test")
+
+        monkeypatch.setattr(update, "latest", fail)
+        assert "cannot reach GitHub: test" in await headline(app, pilot)
+
+
+async def test_update_that_cannot_be_installed(
+    app: PodmanAuditApp, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    offer(monkeypatch, (99, 0, 0))
+
+    def fail(_: update.Release) -> update.Plan:
+        raise update.UpdateError("This copy belongs to eric.")
+
+    monkeypatch.setattr(update, "make_plan", fail)
+    async with app.run_test(size=SIZE) as pilot:
+        await ready(pilot)
+        assert "belongs to eric" in await headline(app, pilot)
+        assert app.screen.query_one("#install", Button).disabled
+
+
+def test_install_runs_the_plan(tmp_path: Path, capfd: pytest.CaptureFixture[str]) -> None:
+    release = update.Release((99, 0, 0), {}, "", b"")
+    assert install(release, update.Plan((("echo", "a b"), ("true",))))
+    assert "$ echo 'a b'\n" in capfd.readouterr().out
+    marker = tmp_path / "marker"
+    assert not install(release, update.Plan((("false",), ("touch", str(marker)))))
+    assert not marker.exists()  # stops at the first failure
+    assert not install(release, update.Plan((("does-not-exist",),)))
+    assert not install(release, update.Plan(folder=tmp_path))
+    assert "Error: cannot read the release archive" in capfd.readouterr().out
 
 
 def test_clipboard_tool(monkeypatch: pytest.MonkeyPatch) -> None:

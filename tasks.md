@@ -7,6 +7,18 @@
 - [x] Instructions per page, references, README, CONFIGURATION, SECURITY, CHANGELOG
 - [x] CI, Trivy (PR + weekly), Dependabot (weekly)
 - [x] Real Podman 5.8.6 and 6.2.1, rootless
-- [ ] PR to `main`; CI green on GitHub
-- [ ] Tag v1.0.0
+- [x] PR to `main`; CI green on GitHub
+- [x] v1.0.0 released
 - [x] Point the READMEs of the three old repos here, then archive them
+
+## v1.1.0
+
+- [x] `--all-extra` and its five columns follow each other
+- [x] Clock, percentage, time left and current step while a script runs
+- [x] Colors in `inspect-container-users`
+- [x] Key bar: Stop, flash, gray when not possible with a reason, Options lit
+- [x] F5 reports what it found
+- [x] Update from inside the app, with the difference shown first
+- [x] Page names separated
+- [x] Runs from any folder without pipx, and updates itself there
+- [ ] Merge, then release v1.1.0

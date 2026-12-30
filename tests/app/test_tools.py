@@ -56,7 +56,7 @@ def test_exit_codes_match_the_script(tool: Tool) -> None:
 def test_flags_are_consistent(tool: Tool) -> None:
     keys = {flag.key for flag in tool.flags}
     assert len(keys) == len(tool.flags)
-    assert all(other in keys for flag in tool.flags for other in flag.excludes)
+    assert all(other in keys for flag in tool.flags for other in flag.excludes + flag.members)
     assert tool.instructions.is_file()
 
 
@@ -73,6 +73,11 @@ def test_build_args() -> None:
         *("-q", "--log-dir", "/home/eric/my logs", "-c", "x"),
         *("--", "/home/eric/units", "/srv/a b"),
     ]
+
+
+def test_all_extra_replaces_its_five() -> None:
+    five = dict.fromkeys(("driver", "gateway", "dns", "internal", "mac"), "")
+    assert build_args(TOOLS[0], {**five, "all-extra": "", "map": ""}, None, HOME) == ["-m", "-a"]
 
 
 def test_build_args_refuses_incomplete_choices() -> None:

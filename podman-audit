@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+#
+# Runs podman-audit from the folder this file is in, wherever that is. Not needed
+# after an install with pipx.
+#
+# Put this file and the folder podman_audit next to each other, for example in a
+# folder on your PATH, or link to this file from there. The first start installs
+# Textual into .podman-audit-venv beside them; nothing else on the system changes.
+# In the app, `u` updates this same copy.
+set -euo pipefail
+
+here=$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")
+venv="$here/.podman-audit-venv"
+wanted="$here/podman_audit/requirements.txt"
+installed="$venv/requirements.txt"    # what the venv was made from
+
+die() {
+    printf 'podman-audit: %s\n' "$*" >&2
+    exit 1
+}
+
+[[ -f "$wanted" ]] || die "the folder podman_audit is missing in $here"
+
+# Set up at the first start, after an update that needs other packages, and after
+# a new Python version (the packages of the old one are out of sight then).
+if ! cmp -s -- "$wanted" "$installed" || ! "$venv/bin/python" -P -c 'import podman_audit' 2>/dev/null; then
+    [[ -O "$here" ]] || die "$here belongs to $(stat -c %U -- "$here"): start it once as that user first"
+    python3 -c 'import sys; sys.exit(sys.version_info < (3, 12))' 2>/dev/null \
+        || die "Python 3.12 or newer is needed (python3)"
+    echo "podman-audit: setting up in $here (first start, or something changed)..." >&2
+    python3 -m venv --clear -- "$venv" >&2 \
+        || die "cannot create $venv (Debian/Ubuntu: sudo apt install python3-venv)"
+    "$venv/bin/python" -m pip install --quiet --disable-pip-version-check \
+        --require-hashes --no-deps --only-binary=:all: -r "$wanted" >&2 \
+        || die "cannot install the packages it needs, see above"
+    # Four levels up from site-packages is $here. Relative, so the folder can be moved.
+    site=$("$venv/bin/python" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+    echo '../../../..' > "$site/podman-audit.pth"
+    cp -- "$wanted" "$installed"    # last: without it, the next start tries again
+fi
+
+# Leave no files of root in a user's copy, where a later update could not remove them.
+[[ -O "$here" ]] || export PYTHONDONTWRITEBYTECODE=1
+exec "$venv/bin/python" -P -m podman_audit "$@"
