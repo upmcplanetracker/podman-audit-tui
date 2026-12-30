@@ -2,9 +2,9 @@
 
 Newest first.
 
-## v1.2.1
+## v1.3.0
 
-- When it starts, the app also says so if you are on the latest version, for 5 seconds.
+- `podman-audit --uninstall` deletes the app, however it was installed. It shows what goes and asks first.
 
 ## v1.2.0
 

@@ -24,6 +24,8 @@ exec bash -l                                    # reload the shell
 
 No pipx? [Put it in any folder](docs/CONFIGURATION.md#without-pipx-any-folder-also-on-your-path), also directly on your PATH. To update, press `u` in the app: it shows what changes before it installs anything. Needs Python 3.12 or newer.
 
+To remove it: `podman-audit --uninstall`. It shows what it deletes and asks first.
+
 ## Use
 
 ```bash

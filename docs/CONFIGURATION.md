@@ -7,6 +7,7 @@ There is no config file. Everything is in the app, or on the command line.
 ```
 podman-audit [--root] [--page ip|network|users] [--save-dir DIR] [--hostname] [--autosave] [--no-update-check]
 podman-audit [--root] ip|network|users [options of that script]
+podman-audit [--root] --uninstall [--yes]
 ```
 
 | Option | What it does |
@@ -17,6 +18,7 @@ podman-audit [--root] ip|network|users [options of that script]
 | `--hostname` | Computer name in file names |
 | `--autosave` | Save every run by itself |
 | `--no-update-check` | Do not look for a new version at the start |
+| `--uninstall` | Delete podman-audit (see [Uninstalling](#uninstalling)). `--yes` skips the question |
 
 To make your choices permanent, use an alias: `alias pa='podman-audit --save-dir ~/reports --hostname'`.
 
@@ -53,6 +55,22 @@ The app finds out by itself where it is and how it got there:
 
 It has to run as the user the copy belongs to: if the app runs as root, restart rootless first.
 
+## Uninstalling
+
+`podman-audit --uninstall` shows what it is going to do and asks first. Without a terminal it needs `--yes`.
+
+| Installed with | What it does |
+|---|---|
+| pipx, uv | `pipx uninstall podman-audit-tui`, or the same with uv. This also removes the three old command names |
+| By hand, in any folder | Deletes `podman-audit`, `podman_audit/` and `.podman-audit-*` there, and links to it in your PATH. Other files in the folder stay |
+| `git clone` | Nothing. Delete the folder yourself |
+
+A copy that belongs to root, such as one in `/usr/local/bin`: `podman-audit --root --uninstall`.
+
+Saved reports, containers, and the packages from apt or dnf stay. If bash still looks for it at the old place, run `hash -r`.
+
+Before v1.3.0 there is no `--uninstall`: use the command from the table, or delete those files.
+
 ## Without pipx: any folder, also on your PATH
 
 `podman-audit` and `podman_audit/` side by side are all it takes. For example, directly in `~/bin`:
@@ -68,7 +86,7 @@ Or keep the folder elsewhere and link to it: `ln -s ~/apps/podman-audit-tui/podm
 
 If the shell says `command not found`, the folder is not on your PATH, or the shell has not noticed yet: run `exec bash -l`, or log out and back in.
 
-The first start installs Textual into `.podman-audit-venv` in the same folder, which takes a moment and needs the network. The folder can be moved. To remove it all, delete `podman-audit`, `podman_audit/` and `.podman-audit-*`. If you also installed it with pipx, the one that comes first in your PATH runs: `type -a podman-audit`.
+The first start installs Textual into `.podman-audit-venv` in the same folder, which takes a moment and needs the network. The folder can be moved. To remove it all: `podman-audit --uninstall`. If you also installed it with pipx, the one that comes first in your PATH runs: `type -a podman-audit`.
 
 ## Choosing containers
 

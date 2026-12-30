@@ -52,3 +52,8 @@ So: a Python package (`podman_audit`) ships the scripts unchanged in behaviour. 
 - **Updates** come from GitHub releases, not from `main`. The app compares the downloaded release with the installed files, then gives pipx the address with the SHA-256 of that same download.
 - **Any folder.** The launcher `podman-audit` resolves its own location, keeps a private venv beside it and starts the package next to it. An update of such a copy renames the old files away and the new ones in, all or nothing, and touches only these two names, because the folder may be someone's `~/bin`.
 - **Colors** in the users script are added to finished lines, so the text without them is the same as before (tested).
+
+## 7. v1.3.0: uninstall
+
+- **`--uninstall` undoes the way it was installed**: pipx or uv remove what they put there; in a folder only the launcher, the package and `.podman-audit-*` go, by name, plus links to the launcher in the PATH. A git checkout is left to its owner.
+- It lists what goes and asks. Without a terminal it needs `--yes`.

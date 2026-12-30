@@ -22,3 +22,8 @@
 - [x] Page names separated
 - [x] Runs from any folder without pipx, and updates itself there
 - [ ] Merge, then release v1.1.0
+
+## v1.3.0
+
+- [x] `--uninstall` for pipx, uv and copies in a folder; tried with real installs of each
+- [ ] Merge, then release v1.3.0
