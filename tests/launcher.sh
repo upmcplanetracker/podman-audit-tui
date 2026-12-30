@@ -22,6 +22,14 @@ run() { OUT=$("$@" 2>"$T/err"); RC=$?; ERR=$(cat "$T/err"); }
 is() { [[ "$1" == "$2" ]] || { echo "       expected '$2', got '$1'"; return 1; }; }
 has() { [[ "$1" == *"$2"* ]] || { echo "       missing '$2' in '$1'"; return 1; }; }
 
+# An installed podman-audit would count as "on the PATH" below: leave its folder out.
+while other=$(command -v podman-audit); do
+    PATH=":$PATH:"
+    PATH="${PATH//":${other%/*}:"/:}"
+    PATH="${PATH#:}"
+    PATH="${PATH%:}"
+done
+
 echo "Directly in a folder on the PATH, next to other things"
 bin="$T/my bin"
 mkdir -p "$bin/docs"
@@ -32,6 +40,7 @@ cd / || exit 1
 run podman-audit --version
 check "starts by name" is "$OUT" "podman-audit $VERSION"
 check "says that it is setting up" has "$ERR" "setting up in $bin"
+check "no PATH advice if it is on the PATH" is "${ERR/reload the shell/}" "$ERR"
 run podman-audit --version
 check "sets up only once" is "$ERR" ""
 run podman-audit ip --version
@@ -72,6 +81,7 @@ check "restarts through the launcher" has "$OUT" "$copy/podman-audit"
 run "$copy/podman-audit" --version
 check "the new version runs" is "$OUT" "podman-audit $VERSION"
 check "other packages are installed if they changed" has "$ERR" "setting up"
+check "says how to get it on the PATH if it is not" has "$ERR" "reload the shell afterwards: exec bash -l"
 check "the old version is kept" grep -q '0.9.0' "$copy/.podman-audit-previous/podman_audit/__init__.py"
 check "other files are left alone" is "$(cat "$copy/docs/README.md")" mine
 check "nothing is left over" is "$(find "$copy" -maxdepth 1 -name '.podman-audit-new-*')" ""

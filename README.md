@@ -16,7 +16,11 @@ It replaces three separate scripts, now archived. They are all in here and still
 ```bash
 sudo apt install pipx jq bsdextrautils perl     # Fedora: sudo dnf install pipx jq util-linux perl
 pipx install git+https://github.com/upmcplanetracker/podman-audit-tui
+pipx ensurepath
+exec bash -l                                    # reload the shell
 ```
+
+**`podman-audit: command not found`?** You may need to reload the shell before it sees the new PATH: run `exec bash -l`, or log out and back in.
 
 No pipx? [Put it in any folder](docs/CONFIGURATION.md#without-pipx-any-folder-also-on-your-path), also directly on your PATH. To update, press `u` in the app: it shows what changes before it installs anything. Needs Python 3.12 or newer.
 

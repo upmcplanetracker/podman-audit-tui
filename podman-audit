@@ -37,6 +37,11 @@ if ! cmp -s -- "$wanted" "$installed" || ! "$venv/bin/python" -P -c 'import podm
     site=$("$venv/bin/python" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
     echo '../../../..' > "$site/podman-audit.pth"
     cp -- "$wanted" "$installed"    # last: without it, the next start tries again
+    echo "podman-audit: ready." >&2
+    if ! command -v podman-audit >/dev/null; then
+        echo "To start it by name, put $here on your PATH (or a link to podman-audit in a folder" >&2
+        echo "that is). You may need to reload the shell afterwards: exec bash -l" >&2
+    fi
 fi
 
 # Leave no files of root in a user's copy, where a later update could not remove them.
