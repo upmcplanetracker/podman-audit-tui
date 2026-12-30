@@ -37,6 +37,9 @@ def _parser() -> argparse.ArgumentParser:
     app.add_argument("--save-dir", metavar="DIR", default="", help="folder for saved reports")
     app.add_argument("--hostname", action="store_true", help="computer name in file names")
     app.add_argument("--autosave", action="store_true", help="save every run")
+    app.add_argument(
+        "--no-update-check", action="store_true", help="do not look for a new version at the start"
+    )
     parser.add_argument(
         "script", nargs="?", choices=[*BY_KEY], help="run this script instead of the app"
     )
@@ -64,7 +67,13 @@ def _open_app(identity: Identity, options: argparse.Namespace) -> None:
     from podman_audit.app import Settings, run  # noqa: PLC0415
     from podman_audit.update import restart_command  # noqa: PLC0415
 
-    settings = Settings(options.page, options.save_dir, options.hostname, options.autosave)
+    settings = Settings(
+        options.page,
+        options.save_dir,
+        options.hostname,
+        options.autosave,
+        not options.no_update_check,
+    )
     restart = run(identity, settings)
     if restart is None:
         return

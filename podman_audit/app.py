@@ -17,6 +17,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -96,6 +97,7 @@ class Settings:
     folder: str = ""
     computer: bool = False  # computer name in file names
     autosave: bool = False
+    check: bool = True  # look for a newer release at the start
 
     def as_args(self) -> list[str]:
         """The same settings as command-line options."""
@@ -104,6 +106,8 @@ class Settings:
             args.append("--hostname")
         if self.autosave:
             args.append("--autosave")
+        if not self.check:
+            args.append("--no-update-check")
         return args
 
 
@@ -656,6 +660,25 @@ class PodmanAuditApp(App[Restart]):
         self.action_refresh()
         self.page.query_one("#run", Button).focus()
         self.show_state()
+        if self.settings.check:
+            # A daemon thread, so that a slow network delays neither the start nor quitting.
+            threading.Thread(target=self._check_version, daemon=True).start()
+
+    def _check_version(self) -> None:
+        """In a thread: look for a newer release. Failing to is nobody's concern at the start."""
+        try:
+            version = update.newest()
+        except update.UpdateError:
+            return
+        if version > update.INSTALLED:
+            with contextlib.suppress(RuntimeError):  # the app has been closed meanwhile
+                self.call_from_thread(self._tell_newer, ".".join(map(str, version)))
+
+    def _tell_newer(self, version: str) -> None:
+        """Announce a newer release, and light up the key that installs it."""
+        for bar in self.screen_stack[0].query(KeyBar):
+            bar.mark("update", "on", True)
+        self.notify(f"Version {version} is available: press u to see what is new", timeout=10)
 
     @property
     def page(self) -> ToolPage:
@@ -833,6 +856,7 @@ class PodmanAuditApp(App[Restart]):
             str(page.folder),
             page.query_one("#computer", Checkbox).value,
             page.query_one("#autosave", Checkbox).value,
+            self.settings.check,
         )
 
     def action_plain_view(self) -> None:

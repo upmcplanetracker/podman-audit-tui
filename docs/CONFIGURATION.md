@@ -5,7 +5,7 @@ There is no config file. Everything is in the app, or on the command line.
 ## Command line
 
 ```
-podman-audit [--root] [--page ip|network|users] [--save-dir DIR] [--hostname] [--autosave]
+podman-audit [--root] [--page ip|network|users] [--save-dir DIR] [--hostname] [--autosave] [--no-update-check]
 podman-audit [--root] ip|network|users [options of that script]
 ```
 
@@ -16,6 +16,7 @@ podman-audit [--root] ip|network|users [options of that script]
 | `--save-dir DIR` | Folder for saved reports (default: your home folder) |
 | `--hostname` | Computer name in file names |
 | `--autosave` | Save every run by itself |
+| `--no-update-check` | Do not look for a new version at the start |
 
 To make your choices permanent, use an alias: `alias pa='podman-audit --save-dir ~/reports --hostname'`.
 
@@ -37,6 +38,8 @@ A gray key can do nothing right now; press it to see why. During a run that goes
 The line above the output shows how much is done, the time left and when it should finish, and below that what the script is doing. The time left assumes that the remaining containers take as long as the average so far, so it gets better along the way. It appears once there is something to go by. Each page can run its own job at the same time.
 
 ## Updating
+
+At every start the app asks GitHub, in the background, for the number of the newest release. If it is newer than yours, it says so and `Update` lights up. Without a network nothing happens. `--no-update-check` turns this off; running a script directly (`podman-audit ip`) never checks.
 
 `u` asks GitHub for the newest **release** and shows its changelog and the difference to your installed files. Nothing is installed until you press **Update and restart**. The installer gets the checksum of the download you just looked at, and refuses anything else. If it fails, the version you have stays.
 
