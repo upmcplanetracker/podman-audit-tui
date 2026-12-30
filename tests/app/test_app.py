@@ -586,10 +586,22 @@ async def test_new_version_at_the_start(
         assert key(app, "update").has_class("on")
 
 
-@pytest.mark.parametrize("case", ["same version", "no network", "turned off"])
+async def test_latest_version_at_the_start(
+    app: PodmanAuditApp, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(update, "newest", lambda: update.INSTALLED)
+    async with app.run_test(size=SIZE) as pilot:
+        await until(pilot, lambda: bool(said(app)))
+        (note,) = app._notifications
+        assert note.message.startswith("You are on the latest version, ")
+        assert note.timeout == 5
+        assert not key(app, "update").has_class("on")
+
+
+@pytest.mark.parametrize("case", ["newer than the release", "no network", "turned off"])
 async def test_quiet_start(app: PodmanAuditApp, monkeypatch: pytest.MonkeyPatch, case: str) -> None:
-    if case == "same version":
-        monkeypatch.setattr(update, "newest", lambda: update.INSTALLED)
+    if case == "newer than the release":
+        monkeypatch.setattr(update, "newest", lambda: (0, 1, 0))
     if case == "turned off":
         monkeypatch.setattr(update, "newest", lambda: (99, 0, 0))
         app.settings = replace(app.settings, check=False)

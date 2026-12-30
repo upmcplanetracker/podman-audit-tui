@@ -670,15 +670,18 @@ class PodmanAuditApp(App[Restart]):
             version = update.newest()
         except update.UpdateError:
             return
-        if version > update.INSTALLED:
-            with contextlib.suppress(RuntimeError):  # the app has been closed meanwhile
-                self.call_from_thread(self._tell_newer, ".".join(map(str, version)))
+        with contextlib.suppress(RuntimeError):  # the app has been closed meanwhile
+            self.call_from_thread(self._tell_version, version)
 
-    def _tell_newer(self, version: str) -> None:
-        """Announce a newer release, and light up the key that installs it."""
-        for bar in self.screen_stack[0].query(KeyBar):
-            bar.mark("update", "on", True)
-        self.notify(f"Version {version} is available: press u to see what is new", timeout=10)
+    def _tell_version(self, newest: update.Version) -> None:
+        """Say if there is a newer release, and light up the key that installs it."""
+        if newest > update.INSTALLED:
+            for bar in self.screen_stack[0].query(KeyBar):
+                bar.mark("update", "on", True)
+            name = ".".join(map(str, newest))
+            self.notify(f"Version {name} is available: press u to see what is new", timeout=10)
+        elif newest == update.INSTALLED:
+            self.notify(f"You are on the latest version, {__version__}", timeout=5)
 
     @property
     def page(self) -> ToolPage:

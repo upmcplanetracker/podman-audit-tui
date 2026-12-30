@@ -41,7 +41,7 @@ The line above the output shows how much is done, the time left and when it shou
 
 ## Updating
 
-At every start the app asks GitHub, in the background, for the number of the newest release. If it is newer than yours, it says so and `Update` lights up. Without a network nothing happens. `--no-update-check` turns this off; running a script directly (`podman-audit ip`) never checks.
+At every start the app asks GitHub, in the background, for the number of the newest release. If it is newer than yours, it says so and `Update` lights up; if you have the latest, it says that for 5 seconds. Without a network nothing happens. `--no-update-check` turns this off; running a script directly (`podman-audit ip`) never checks.
 
 `u` asks GitHub for the newest **release** and shows its changelog and the difference to your installed files. Nothing is installed until you press **Update and restart**. The installer gets the checksum of the download you just looked at, and refuses anything else. If it fails, the version you have stays.
 
