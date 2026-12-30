@@ -34,7 +34,7 @@ echo "Directly in a folder on the PATH, next to other things"
 bin="$T/my bin"
 mkdir -p "$bin/docs"
 echo mine > "$bin/docs/README.md"
-cp -r "$ROOT/podman-audit" "$ROOT/podman_audit" "$bin/"
+cp -R "$ROOT/podman-audit" "$ROOT/podman_audit" "$bin/"
 export PATH="$bin:$PATH"
 cd / || exit 1
 run podman-audit --version
@@ -103,7 +103,7 @@ git -C "$ROOT" rev-parse --git-dir >/dev/null 2>&1 && {
     git config --global user.email test@example.com
     git init -q -b main "$T/origin/podman-audit-tui"
     origin="$T/origin/podman-audit-tui"
-    cp -r "$ROOT/podman-audit" "$ROOT/podman_audit" "$origin/"
+    cp -R "$ROOT/podman-audit" "$ROOT/podman_audit" "$origin/"
     cp "$ROOT/.gitignore" "$origin/"
     git -C "$origin" add -A && git -C "$origin" commit -qm one
     git clone -q "$origin" "$T/clone"

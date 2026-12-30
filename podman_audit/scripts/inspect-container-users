@@ -61,7 +61,7 @@ fi
 # Constants
 # ---------------------------------------------------------------------------
 readonly PROG="${0##*/}"
-readonly VERSION="1.4.0"
+readonly VERSION="1.4.1"
 readonly PODMAN_TIMEOUT="${ICU_PODMAN_TIMEOUT:-60}"   # seconds per podman call
 readonly PULL_TIMEOUT="${ICU_PULL_TIMEOUT:-600}"       # seconds per podman pull
 readonly MAX_EXTRACT_BYTES=1048576                     # cap per file read from an image
@@ -1283,7 +1283,7 @@ inspect_running() {
     if [[ -z "$display" ]]; then
         detail "(no processes reported)"
         unknown_containers+=("$cname (unit: $unit, no processes reported)")
-    elif ! cut -f2 <<<"$pairs" | grep -qvxF '?'; then
+    elif ! grep -qvxF '?' < <(cut -f2 <<<"$pairs"); then
         # Rootless without a delegated cgroup: podman takes every process it
         # can see for the container's, and finds none of them on the host.
         detail "No process could be matched to a host user, so the list above is probably not"

@@ -2,6 +2,10 @@
 
 Newest first.
 
+## v1.3.1
+
+- `inspect-container-users` 1.4.1: a container with a very long process list could be reported as "podman top matched no process to a host user" although its processes were matched.
+
 ## v1.3.0
 
 - `podman-audit --uninstall` deletes the app, however it was installed. It shows what goes and asks first.

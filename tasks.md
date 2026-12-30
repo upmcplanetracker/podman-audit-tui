@@ -21,9 +21,14 @@
 - [x] Update from inside the app, with the difference shown first
 - [x] Page names separated
 - [x] Runs from any folder without pipx, and updates itself there
-- [ ] Merge, then release v1.1.0
+- [x] Merge, then release v1.1.0
 
 ## v1.3.0
 
 - [x] `--uninstall` for pipx, uv and copies in a folder; tried with real installs of each
-- [ ] Merge, then release v1.3.0
+- [x] Merge, then release v1.3.0
+
+## v1.3.1
+
+- [x] Pipes into `grep -q` that could fail at random, `cp -R` (ShellCheck 0.12)
+- [ ] Merge, then release v1.3.1

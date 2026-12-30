@@ -47,7 +47,7 @@ unit() {
 }
 # bucket TITLE - the lines of the summary below TITLE.
 bucket() { awk -v t="$1" 'index($0, t " (") == 1 { f = 1; next } /^$/ { f = 0 } f' <<< "$OUT"; }
-in_bucket() { bucket "$1" | grep -qF -- "$2"; }
+in_bucket() { grep -qF -- "$2" < <(bucket "$1"); }
 
 unit root
 unit user --user 12345:12345
