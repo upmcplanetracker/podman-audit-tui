@@ -64,6 +64,7 @@ Unit files are read the way systemd and Quadlet read them:
 | `-p` | `--pull` | Pull images that are missing locally for units that aren't running, so their `/etc/passwd` and `Config.User` can be shown. Running containers never need this. |
 | | `--fail-on-root` | Exit with status `5` if a container runs **only** as root, e.g. to get a mail from cron. `--fail-on-root=any` also counts containers that run as root plus other users (most s6-overlay images do). |
 | `-a` | `--all` | Also check containers that no Quadlet unit starts (compose, by hand). Without it, running ones are listed in a note at the end. |
+| | `--color`, `--no-color` | Colors on or off. Default: on if the output is a terminal and `NO_COLOR` is not set. The log file never has colors. |
 | `-c` | `--container NAME` | Check only this container (exact name). Repeat for several. It need not belong to a unit. |
 | `-V` | `--version` | Show the version and exit. |
 | `-h` | `--help` | Show help and exit. |

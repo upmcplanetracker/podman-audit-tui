@@ -1077,6 +1077,63 @@ test_containers_without_unit_are_named() {
     teardown
 }
 
+strip_colors() { sed 's/\x1b\[[0-9;]*m//g'; }
+
+test_color() {
+    echo "--color only adds colors"
+    selection_fixture
+    mk_container mixed mixed.service running sha256web "root  $ME" "nginx  100999"
+    echo docker.io/acme/web:1 > "$STUB_DIR/containers/mixed/image"
+    local mode plain esc=$'\x1b'
+    for mode in -qa -a "-qc web" "-q -c nope"; do
+        # shellcheck disable=SC2086  # split into options on purpose
+        run_script $mode "$T/units"; plain="$OUT"
+        assert_not_contains "$OUT" "$esc" "$mode: no colors without a terminal"
+        # shellcheck disable=SC2086
+        run_script --color $mode "$T/units"
+        assert_contains "$OUT" "${esc}[" "$mode: --color works without a terminal"
+        assert_eq "$(strip_colors <<<"$OUT")" "$plain" "$mode: same text underneath"
+    done
+    run_script --color -qa "$T/units"
+    assert_contains "$OUT" "${esc}[1;31mRunning ONLY as root (1):${esc}[0m" "section title"
+    assert_contains "$OUT" "${esc}[2mUnknown / check failed (0):${esc}[0m" "empty sections stay in the background"
+    assert_contains "$OUT" "  - ${esc}[1;31mdb${esc}[0m (" "name in the color of its section"
+    assert_contains "$OUT" "${esc}[1;32mnginx->100999${esc}[0m, ${esc}[1;31mroot->$ME${esc}[0m" "root and other users differ"
+    run_script --color --no-color -q "$T/units"
+    assert_not_contains "$OUT" "$esc" "the last of --color and --no-color counts"
+    run_script --color -q --log-dir "$T/logs" "$T/units"
+    assert_not_contains "$(cat "$T"/logs/*.log)" "$esc" "no colors in the log"
+    teardown
+}
+
+test_app_progress() {
+    echo "Progress for the app"
+    selection_fixture
+    local file="$T/progress" trace="$T/trace" total
+    : > "$trace"
+    # Every write is a new state of the file: record them through the stub.
+    printf '#!/bin/sh\ncat "%s" >> "%s"\nexec "%s" "$@"\n' "$file" "$trace" "$HERE/stub/podman" > "$T/podman"
+    chmod +x "$T/podman"
+    : > "$file"
+    run_env PATH="$T:$PATH" PODMAN_AUDIT_PROGRESS="$file" -- -qa "$T/units"
+    assert_eq "$RC" "0" "exit status 0"
+    assert_not_contains "$OUT$ERR" "reading its image" "nothing of it in the output"
+    assert_eq "$(cat "$file")" "5 5 writing the summary" "ends with everything done"
+    total="$(awk '$2 > 0 {print $2}' "$trace" | sort -u)"
+    assert_eq "$total" "5" "the total is right from the start: four units and adhoc"
+    assert_contains "$(cat "$trace")" " 5 web: reading its image" "names the container and the step"
+    assert_contains "$(cat "$trace")" "4 5 adhoc: " "containers without a unit come last"
+    assert_eq "$(awk '$2 > 0 {print $1}' "$trace" | sort -nc 2>&1)" "" "never goes backwards"
+    : > "$trace"
+    run_env PATH="$T:$PATH" PODMAN_AUDIT_PROGRESS="$file" -- -q -c db -c adhoc "$T/units"
+    assert_eq "$(awk '$2 > 0 {print $2}' "$trace" | sort -u)" "2" "with -c, counts the containers named"
+    assert_eq "$(cat "$file")" "2 2 writing the summary" "and gets there"
+    run_env PODMAN_AUDIT_PROGRESS="$T/none" -- -q "$T/units"
+    assert_eq "$RC" "0" "a missing file is ignored"
+    [[ ! -e "$T/none" ]]; assert_eq "$?" "0" "and not created"
+    teardown
+}
+
 # ---------------------------------------------------------------------------
 for t in $(declare -F | awk '{print $3}' | grep '^test_'); do
     "$t"

@@ -2,7 +2,7 @@ version: 2
 updates:
   # Textual (the app) and the development tools
   - package-ecosystem: pip
-    directory: /
+    directories: [/, /podman_audit]
     schedule:
       interval: weekly
     # Hijacked releases are usually found within days, so don't be the first to use a new one

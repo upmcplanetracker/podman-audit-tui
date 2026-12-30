@@ -62,14 +62,17 @@ def identify(env: Mapping[str, str] | None = None, euid: int | None = None) -> I
     return Identity(user, caller)
 
 
-def _self(args: Sequence[str]) -> list[str]:
+def self_command(args: Sequence[str]) -> list[str]:
+    """Command that runs podman-audit with ``args`` as the current user."""
     # -P: do not import from the current folder, which matters most as root.
     return [sys.executable, "-P", "-m", "podman_audit", *args]
 
 
 def root_command(args: Sequence[str]) -> list[str]:
     """Command that runs podman-audit with ``args`` as root."""
-    return ["sudo", "--", *_self(args)]
+    # -B: leave no files of root in the user's copy, where a later update could not remove them.
+    python, *rest = self_command(args)
+    return ["sudo", "--", python, "-B", *rest]
 
 
 def user_command(user: User, args: Sequence[str]) -> list[str]:
@@ -83,4 +86,4 @@ def user_command(user: User, args: Sequence[str]) -> list[str]:
         env.append(f"XDG_RUNTIME_DIR={runtime}")
         if (runtime / "bus").exists():
             env.append(f"DBUS_SESSION_BUS_ADDRESS=unix:path={runtime}/bus")
-    return ["sudo", "-H", "-u", user.name, "--", "env", *env, *_self(args)]
+    return ["sudo", "-H", "-u", user.name, "--", "env", *env, *self_command(args)]

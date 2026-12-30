@@ -9,7 +9,7 @@ from collections.abc import Sequence
 from typing import NoReturn
 
 from podman_audit import GITHUB_URL, __version__
-from podman_audit.privileges import Identity, identify, root_command, user_command
+from podman_audit.privileges import Identity, identify, root_command, self_command, user_command
 from podman_audit.tools import BY_KEY, TOOLS, Tool
 
 EPILOG = """\
@@ -62,13 +62,16 @@ def run_script(tool: Tool, args: Sequence[str]) -> NoReturn:
 def _open_app(identity: Identity, options: argparse.Namespace) -> None:
     # Imported here: the scripts must work, and start fast, without the app.
     from podman_audit.app import Settings, run  # noqa: PLC0415
+    from podman_audit.update import restart_command  # noqa: PLC0415
 
     settings = Settings(options.page, options.save_dir, options.hostname, options.autosave)
-    switch = run(identity, settings)
-    if switch is None:
+    restart = run(identity, settings)
+    if restart is None:
         return
-    args = switch.settings.as_args()
-    if switch.root:
+    args = restart.settings.as_args()
+    if restart.root is None:
+        _replace(restart_command(args) or self_command(args))
+    if restart.root:
         _replace(root_command(args))
     if identity.caller:
         # Root's current folder may be closed to the user, and Podman refuses to start there.

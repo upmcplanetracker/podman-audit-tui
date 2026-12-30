@@ -2,6 +2,26 @@
 
 Newest first.
 
+## v1.1.0
+
+**App**
+
+- While a script runs: a clock, a progress bar with percentage, the time left, when it should be done, and what it is working on.
+- `u` updates the app: it shows what is new and the difference to your files, then installs the release and restarts.
+- Works without pipx: put `podman-audit` and `podman_audit/` in any folder, also one on your PATH. `u` finds out where it is and updates that copy.
+- `x` stops a run. The keys at the bottom are in the same order as the buttons, and flash when pressed.
+- Keys and buttons that make no sense right now are gray, and say why when pressed ("Busy, try again when the job is done").
+- `Options` is lit while the options are shown.
+- Refresh (`F5`) says what it found: how many containers, and which are new or gone.
+- IP addresses: `--all-extra` and its five columns tick each other.
+- Page names are easier to tell apart.
+- Fixed: after a long run the output could stay at the end instead of the beginning.
+
+**Scripts**
+
+- `inspect-container-users` 1.4.0: `--color` and `--no-color`. Colors are on by default on a terminal, off in pipes and logs. The progress bar of `-q` shows the current step, and counts containers without a unit.
+- `podman-ip-inspector` 1.5.1, `podman-network-audit` 1.5.2: tell the app how far they are. No change on the command line.
+
 ## v1.0.0
 
 First release. One app and one command for three scripts that used to have their own repositories.

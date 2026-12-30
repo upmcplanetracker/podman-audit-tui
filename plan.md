@@ -44,3 +44,11 @@ So: a Python package (`podman_audit`) ships the scripts unchanged in behaviour. 
 - Real Podman 5 and 6, root and rootless.
 - Trivy (vulnerable dependencies, secrets), also weekly.
 - Dependabot for Python packages and actions.
+
+## 6. v1.1.0: feedback while it works
+
+- **Progress** comes from the scripts, not from guessing: they write `DONE TOTAL ACTIVITY` to a file named by the app. A file instead of a pipe, because `podman` can leave helpers behind that would keep a pipe open. `progress.py` turns it into percentage and time left.
+- **Every key answers.** Keys that make no sense now stay pressable but gray, and say why. A key bar of our own replaces Textual's footer, which cannot show that.
+- **Updates** come from GitHub releases, not from `main`. The app compares the downloaded release with the installed files, then gives pipx the address with the SHA-256 of that same download.
+- **Any folder.** The launcher `podman-audit` resolves its own location, keeps a private venv beside it and starts the package next to it. An update of such a copy renames the old files away and the new ones in, all or nothing, and touches only these two names, because the folder may be someone's `~/bin`.
+- **Colors** in the users script are added to finished lines, so the text without them is the same as before (tested).
