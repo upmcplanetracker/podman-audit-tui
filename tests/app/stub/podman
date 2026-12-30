@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Podman stand-in for the app's tests. Serves the files in $STUB; $STUB/fail makes every call fail.
+[[ -e "$STUB/fail" ]] && { echo "Error: stub failure" >&2; exit 125; }
+case "$1 $2" in
+    "version --format") echo "6.2.1" ;;
+    "ps -a") cat "$STUB/ps" ;;
+    "container inspect") cat "$STUB/inspect"; [[ ! -e "$STUB/gone" ]] ;;
+    "network ls") printf 'media\nweb\n' ;;
+    *) echo "stub: unsupported: $*" >&2; exit 2 ;;
+esac

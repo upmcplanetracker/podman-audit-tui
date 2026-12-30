@@ -1,0 +1,24 @@
+version: 2
+updates:
+  # Textual (the app) and the development tools
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: weekly
+    # Hijacked releases are usually found within days, so don't be the first to use a new one
+    cooldown:
+      default-days: 7
+    groups:
+      python:
+        patterns: ["*"]
+
+  # The actions used in .github/workflows, including the Trivy scanner
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ["*"]
