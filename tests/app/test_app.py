@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import re
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -573,6 +574,31 @@ async def test_update_that_cannot_be_installed(
         await ready(pilot)
         assert "belongs to eric" in await headline(app, pilot)
         assert app.screen.query_one("#install", Button).disabled
+
+
+async def test_new_version_at_the_start(
+    app: PodmanAuditApp, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(update, "newest", lambda: (99, 0, 0))
+    async with app.run_test(size=SIZE) as pilot:
+        await until(pilot, lambda: bool(said(app)))
+        assert said(app) == ["Version 99.0.0 is available: press u to see what is new"]
+        assert key(app, "update").has_class("on")
+
+
+@pytest.mark.parametrize("case", ["same version", "no network", "turned off"])
+async def test_quiet_start(app: PodmanAuditApp, monkeypatch: pytest.MonkeyPatch, case: str) -> None:
+    if case == "same version":
+        monkeypatch.setattr(update, "newest", lambda: update.INSTALLED)
+    if case == "turned off":
+        monkeypatch.setattr(update, "newest", lambda: (99, 0, 0))
+        app.settings = replace(app.settings, check=False)
+        assert app.settings.as_args()[-1] == "--no-update-check"
+    async with app.run_test(size=SIZE) as pilot:
+        await ready(pilot)
+        await pilot.pause(0.3)
+        assert said(app) == []
+        assert not key(app, "update").has_class("on")
 
 
 def test_install_runs_the_plan(tmp_path: Path, capfd: pytest.CaptureFixture[str]) -> None:

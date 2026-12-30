@@ -1,6 +1,7 @@
 """Look for a newer release on GitHub, show what would change, and install it.
 
-Runs only when the user asks for it. What is shown is what gets installed: pipx is given the hash
+The start of the app only asks for the newest version number. The rest happens when the user asks
+for it. What is shown is what gets installed: pipx is given the hash
 of the archive the comparison was made with, and a copy without pipx is replaced from that archive.
 """
 
@@ -132,14 +133,19 @@ def read_archive(data: bytes) -> tuple[dict[str, str], str]:
     return texts, changelog
 
 
-def latest() -> Release:
-    """Download the newest release."""
+def newest() -> Version:
+    """Ask GitHub for the version of the newest release, without downloading it."""
     try:
         tag = json.loads(_fetch(LATEST))["tag_name"]
     except (ValueError, KeyError, TypeError) as error:
         raise UpdateError("GitHub gave an unexpected answer") from error
-    version = parse_version(str(tag))
-    data = _fetch(f"{GITHUB_URL}/archive/refs/tags/{tag}.tar.gz")
+    return parse_version(str(tag))
+
+
+def latest() -> Release:
+    """Download the newest release."""
+    version = newest()
+    data = _fetch(f"{GITHUB_URL}/archive/refs/tags/v{'.'.join(map(str, version))}.tar.gz")
     return Release(version, *read_archive(data), data)
 
 

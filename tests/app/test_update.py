@@ -15,6 +15,7 @@ import pytest
 from podman_audit import GITHUB_URL, update
 from podman_audit.update import Release, UpdateError
 
+NEWEST = update.newest  # the real one: conftest.py replaces it
 CHANGELOG = "# Changelog\n\n## v1.3.0\n\nthree\n\n## v1.2.0\n\ntwo\n\n## v1.1.0\n\none\n"
 FILES = {
     "podman-audit": "launcher\n",
@@ -55,6 +56,7 @@ def test_versions_compare_as_numbers() -> None:
 
 
 def test_latest(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(update, "newest", NEWEST)
     asked = []
 
     def fetch(url: str) -> bytes:
@@ -76,6 +78,7 @@ def test_latest(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.mark.parametrize("answer", [b"", b"[]", b"{}", b"<html>"])
 def test_odd_answers(monkeypatch: pytest.MonkeyPatch, answer: bytes) -> None:
+    monkeypatch.setattr(update, "newest", NEWEST)
     monkeypatch.setattr(update, "_fetch", lambda _: answer)
     with pytest.raises(UpdateError, match="unexpected answer"):
         update.latest()
@@ -88,6 +91,7 @@ def test_odd_archives(data: bytes) -> None:
 
 
 def test_no_network(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(update, "newest", NEWEST)
     monkeypatch.setattr(update, "LATEST", "https://127.0.0.1:1/")
     for name in ("https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"):
         monkeypatch.delenv(name, raising=False)

@@ -2,6 +2,10 @@
 
 Newest first.
 
+## v1.2.0
+
+- The app looks for a newer release when it starts, says so, and lights up `Update`. Nothing is downloaded or installed by itself. `--no-update-check` turns it off.
+
 ## v1.1.1
 
 - README: reload the shell after installing if `podman-audit` is not found, and how to find old copies of the scripts.

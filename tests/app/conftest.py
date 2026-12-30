@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from podman_audit import app as app_module
-from podman_audit import clipboard
+from podman_audit import clipboard, update
 from podman_audit.app import PodmanAuditApp, Settings
 from podman_audit.privileges import Identity, User
 from podman_audit.tools import Tool
@@ -95,6 +95,16 @@ def root_app(stub: Path, script: Path, copied: list[str], home: Path) -> PodmanA
     return PodmanAuditApp(
         Identity(User("root", 0, 0, Path("/root")), caller), replace(Settings(), page="users")
     )
+
+
+@pytest.fixture(autouse=True)
+def no_network(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Never ask GitHub from a test: as if there was no network."""
+
+    def fail() -> update.Version:
+        raise update.UpdateError("cannot reach GitHub: test")
+
+    monkeypatch.setattr(update, "newest", fail)
 
 
 @pytest.fixture(autouse=True)
