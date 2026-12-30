@@ -1134,6 +1134,39 @@ test_app_progress() {
     teardown
 }
 
+test_facts() {
+    echo "Findings for podman-audit all"
+    setup
+    local facts="$T/facts" plain
+    mk_image docker.io/acme/a:1 sha256aaa "" a
+    mk_container rooty rooty.service running sha256aaa "root  $ME"
+    mk_container both both.service running sha256aaa "root  $ME" "abc  100999"
+    mk_container user user.service running sha256aaa "abc  100999" "nginx  100100"
+    mk_container off off.service exited sha256aaa
+    mk_container none none.service running sha256aaa
+    local name
+    for name in rooty both user off none; do
+        unit "$name.container" "[Container]"$'\n'"Image=docker.io/acme/a:1"$'\n'"ContainerName=$name"
+    done
+    run_script -q "$T/units"
+    plain="$OUT"
+    : > "$facts"
+    run_env PODMAN_AUDIT_FACTS="$facts" -- -q "$T/units"
+    assert_eq "$RC" "4" "same exit status"
+    assert_eq "$OUT" "$plain" "same output"
+    local found; found="$(sed 's/\t/|/g' "$facts" | sort)"
+    assert_contains "$found" "runs|rooty|root|rooty.container|root->$ME|" "only root"
+    assert_contains "$found" "|true|" "root is the account that runs podman"
+    assert_contains "$found" "runs|both|mixed|both.container|abc->100999, root->$ME|" "root and others"
+    assert_contains "$found" "runs|user|user|user.container|abc->100999, nginx->100100" "without root"
+    assert_contains "$found" "runs|off|stopped" "not running"
+    assert_contains "$found" "incomplete|none" "unknown"
+    assert_eq "$(wc -l < "$facts" | tr -d ' ')" "5" "nothing else"
+    run_env PODMAN_AUDIT_FACTS="$T/none/facts" -- -q "$T/units"
+    assert_eq "$RC" "1" "findings that cannot be written are an error"
+    teardown
+}
+
 # ---------------------------------------------------------------------------
 for t in $(declare -F | awk '{print $3}' | grep '^test_'); do
     "$t"

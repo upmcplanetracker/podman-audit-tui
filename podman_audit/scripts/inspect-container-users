@@ -61,7 +61,7 @@ fi
 # Constants
 # ---------------------------------------------------------------------------
 readonly PROG="${0##*/}"
-readonly VERSION="1.4.1"
+readonly VERSION="1.5.0"
 readonly PODMAN_TIMEOUT="${ICU_PODMAN_TIMEOUT:-60}"   # seconds per podman call
 readonly PULL_TIMEOUT="${ICU_PULL_TIMEOUT:-600}"       # seconds per podman pull
 readonly MAX_EXTRACT_BYTES=1048576                     # cap per file read from an image
@@ -400,6 +400,17 @@ unset PODMAN_AUDIT_PROGRESS
 app_progress() {
     [[ -n "$APP_PROGRESS" && -f "$APP_PROGRESS" ]] || return 0
     { printf '%s %s %s\n' "$1" "$2" "$3" > "$APP_PROGRESS"; } 2>/dev/null || true
+}
+
+# `podman-audit all` names a file here, and gets the findings of this script in it: one per
+# line, tab-separated. See podman_audit/facts.py for the format. Nothing else changes.
+APP_FACTS="${PODMAN_AUDIT_FACTS:-}"
+unset PODMAN_AUDIT_FACTS
+# Usage: app_fact kind value...
+app_fact() {
+    [[ -n "$APP_FACTS" ]] || return 0
+    local IFS=$'\t'
+    printf '%s\n' "${*//[$'\t\n']/ }" >> "$APP_FACTS" || die "could not write the findings to $APP_FACTS"
 }
 
 # Progress bar: [=====     ] style, redrawn in place on stderr.
@@ -1314,13 +1325,16 @@ inspect_running() {
         if [[ "$has_other" == false ]]; then
             detail "Verdict: RUNNING ONLY AS ROOT ($display)"
             root_only_containers+=("$entry")
+            app_fact runs "$cname" root "$unit" "$display" "$PROBE_MECHANISM" "$is_self" "${recent:+recent}"
         else
             detail "Verdict: RUNNING AS ROOT + OTHER USERS ($display)"
             root_mixed_containers+=("$entry")
+            app_fact runs "$cname" mixed "$unit" "$display" "$PROBE_MECHANISM" "$is_self" "${recent:+recent}"
         fi
     else
         detail "Verdict: running as non-root ($display)"
         nonroot_containers+=("$cname (unit: $unit, live: $display$stale)")
+        app_fact runs "$cname" user "$unit" "$display"
     fi
     scratch_remove
     detail ""
@@ -1803,6 +1817,8 @@ if [[ ${#WANTED[@]} -eq 0 && ${#POS_ARGS[@]} -eq 0 && "$ALL_CONTAINERS" == false
         status ""
     fi
 fi
+for name in "${stopped_containers[@]}"; do app_fact runs "${name%% (*}" stopped; done
+for name in "${unknown_containers[@]}"; do app_fact incomplete "${name%% (*}"; done
 RUN_COMPLETE=true
 if log_incomplete; then
     status "Detail log: $LOGFILE (INCOMPLETE -- a write failed, see warnings)"

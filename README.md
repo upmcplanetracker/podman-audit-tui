@@ -33,6 +33,7 @@ podman-audit                      # the app
 podman-audit ip -m -u             # or one script, without the app
 podman-audit network caddy plex
 podman-audit users -q
+podman-audit all --compare        # everything in one report, and what changed since last time
 ```
 
 In the app: tick containers and options, press `r` to run (`x` stops), then `c` to copy, `s` to save or `p` for a plain view to select from. While it runs you see what it is working on and how long it will take. `?` shows instructions. It runs as you; **Restart as root** goes through sudo, and **Restart rootless** goes back.
@@ -42,6 +43,7 @@ In the app: tick containers and options, press `r` to run (`x` stops), then `c` 
 - Instructions: [IP addresses](podman_audit/instructions/ip.md), [Listening ports](podman_audit/instructions/network.md), [Users and root](podman_audit/instructions/users.md)
 - [Configuration](docs/CONFIGURATION.md): keys, saving, copying, updating, root, use without pipx, moving from the old scripts
 - Full references: [ip](docs/ip.md), [network](docs/network.md), [users](docs/users.md)
+- [Everything at once](docs/all.md): for cron, with a message to ntfy or a webhook, or as JSON
 - [Security](SECURITY.md), [Changelog](CHANGELOG.md)
 
 MIT licensed.

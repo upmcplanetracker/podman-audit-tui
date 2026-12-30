@@ -7,14 +7,17 @@ IMAGE=... uses another busybox image.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import subprocess
 from collections.abc import Iterator
+from dataclasses import replace
+from pathlib import Path
 
 import pytest
 from textual.widgets import SelectionList
 
-from podman_audit import podman
+from podman_audit import audit_all, podman
 from podman_audit.app import PodmanAuditApp, Settings
 from podman_audit.privileges import identify
 from podman_audit.report import plain
@@ -64,6 +67,30 @@ async def test_snapshot(containers: None) -> None:
     assert not found[MEMBER].helper
     (infra,) = [item for item in snapshot.containers if item.helper and item.pod == POD]
     assert infra.networks == f"{PREFIX}-net"
+
+
+def test_audit_all(
+    containers: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    me = identify()
+    identity = replace(me, user=replace(me.user, home=tmp_path))
+    monkeypatch.setattr(audit_all, "SETTLE", 0.1)
+    # 3: podman top cannot see the host's processes (containers in CI)
+    assert audit_all.main(["--json", "--compare"], identity) in {0, 3}
+    report = json.loads(capsys.readouterr().out)
+    solo = report["containers"][SOLO]
+    assert solo["running"]
+    assert solo["ports"] == []
+    assert solo["networks"][f"{PREFIX}-net"][0].count(".") == 3
+    assert report["containers"][MEMBER]["network_mode"] == f"pod:{POD}"
+    assert any(f"{PREFIX}-net" in networks for networks in report["pods"].values())
+    assert report["networks"][f"{PREFIX}-net"]["driver"] == "bridge"
+
+    assert audit_all.main(["--compare"], identity) in {0, 3}
+    assert "No changes since" in capsys.readouterr().out
+    call("rm", "-f", "-t", "0", SOLO)
+    assert audit_all.main(["--compare", "-q"], identity) == audit_all.CHANGED
+    assert f"- {SOLO}: container is gone" in capsys.readouterr().out
 
 
 async def test_every_page_runs(containers: None) -> None:
