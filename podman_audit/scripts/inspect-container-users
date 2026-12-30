@@ -1,0 +1,1664 @@
+#!/usr/bin/env bash
+#
+# inspect-container-users
+#
+# Audits which user(s) the containers behind your Podman Quadlet
+# (.container and .kube) units actually run as.
+#
+# For every unit found (Quadlet's own search paths by default, or the
+# directories given on the command line) it reports, per container:
+#
+#   1. /etc/passwd from inside the image (what accounts exist).
+#   2. Config.User from the image (launch-time default only -- does NOT
+#      reflect an internal privilege drop via setpriv/gosu/su-exec/s6).
+#   3. The ACTUAL user(s) of the live process(es), via
+#      `podman top <container> user huser`, both as seen inside the
+#      container and as mapped on the host. This is the only check that
+#      tells the truth for images that start as root and drop privileges.
+#
+# Image contents are read WITHOUT running anything from the image: a
+# scratch container is created (never started) with networking disabled
+# and image volumes ignored, files are copied out with `podman cp`, and
+# the scratch container is removed again. Scratch containers carry an
+# owner label; ones left behind by a run that was killed are removed at
+# the start of the next run.
+#
+# The container belonging to a unit is found through the
+# PODMAN_SYSTEMD_UNIT label Podman sets on containers started by systemd
+# (handles ContainerName= specifiers and template units). If no labeled
+# container exists, ContainerName= or Quadlet's default name
+# (systemd-<unit>) is tried. All containers of a .kube unit carry its label;
+# the pod's infra and service containers run nothing of yours and are left out.
+# Units with Rootfs= have no image, so only check 3 applies to them. Each container is re-inspected just before it
+# is checked and then addressed by ID, so a restart during the audit is
+# detected instead of mixing data from two containers.
+#
+# With -c, only the named containers are checked, including ones that no
+# unit starts. -a adds those to a full audit; without either option, running
+# ones are named in a note.
+#
+# Results are summarized as:
+#   - Running ONLY as root
+#   - Running as root + other users
+#   - Running as non-root
+#   - Not running / stopped
+#   - Unknown / check failed
+#
+# Run with --help for usage.
+
+set -uo pipefail  # no -e: individual container failures must not abort the run
+
+# Byte-wise collation, as Quadlet (Go) uses: unit and drop-in precedence
+# depends on sort order, and grep/awk/tr must not vary with the locale.
+export LC_ALL=C
+
+if [[ -z "${BASH_VERSINFO:-}" ]] || (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4) )); then
+    echo "Error: bash >= 4.4 is required" >&2
+    exit 1
+fi
+
+# ---------------------------------------------------------------------------
+# Constants
+# ---------------------------------------------------------------------------
+readonly PROG="${0##*/}"
+readonly VERSION="1.3.0"
+readonly PODMAN_TIMEOUT="${ICU_PODMAN_TIMEOUT:-60}"   # seconds per podman call
+readonly PULL_TIMEOUT="${ICU_PULL_TIMEOUT:-600}"       # seconds per podman pull
+readonly MAX_EXTRACT_BYTES=1048576                     # cap per file read from an image
+readonly MAX_ARCHIVE_BYTES=4194304                     # cap on the tar stream from podman cp
+readonly MAX_LINK_HOPS=8                               # symlinks followed inside an image
+readonly RECENT_START_SECS=120                         # "just started" threshold for root
+readonly DEFAULT_IMAGE_PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+readonly EXIT_OUTPUT_INCOMPLETE=3
+readonly EXIT_UNKNOWN=4
+readonly EXIT_ROOT=5
+# Entrypoint given to scratch containers. They are never started; this only
+# guarantees `podman create` succeeds for images without Entrypoint/Cmd and
+# that nothing useful would run if one were started by accident.
+readonly NEVER_RUN_ENTRYPOINT="/.inspect-container-users-never-started"
+readonly SCRATCH_LABEL="io.github.upmcplanetracker.inspect-container-users.scratch=1"
+# Label value is "<pid>:<process start time>" of the run that created it,
+# so orphans can be told apart from a concurrent run's scratch containers.
+readonly OWNER_LABEL_KEY="io.github.upmcplanetracker.inspect-container-users.owner"
+
+# Paths probed for privilege-drop logic, in addition to the image's own
+# Entrypoint/Cmd. Format: "path|tar-wildcard" (empty wildcard = whole path).
+readonly PROBE_SOURCES=(
+    "/entrypoint.sh|"
+    "/docker-entrypoint.sh|"
+    "/usr/local/bin/docker-entrypoint.sh|"
+    "/usr/local/bin/entrypoint.sh|"
+    "/start.sh|"
+    "/run.sh|"
+    "/init|"
+    "/etc/s6-overlay/s6-rc.d|*/run"
+    "/etc/s6-overlay/s6-rc.d|*/up"
+    "/etc/services.d|*/run"
+    "/etc/cont-init.d|"
+)
+
+# Control characters except tab and newline, and the C1 set as UTF-8 encodes it
+# (some terminals act on U+009B like on ESC [). Glob patterns, see printable().
+readonly CTRL_C0=$'[\001-\010\013-\037\177]'
+readonly CTRL_C1=$'\302[\200-\237]'
+
+readonly RE_PUID='(^|[^[:alnum:]_])P[UG]ID([^[:alnum:]_]|$)'
+readonly RE_DROP='(setpriv|gosu|su-exec|s6-setuidgid|s6-applyuidgid|runuser|chpst[[:space:]]+-u)|(^|[[:space:];&|(])su[[:space:]]+[^;&|]*-c([[:space:]]|$)|exec[[:space:]]+su[[:space:]]'
+
+# ---------------------------------------------------------------------------
+# Globals (state)
+# ---------------------------------------------------------------------------
+QUIET=false
+LOG_TO_FILE=false
+AUTO_PULL=false
+ALL_CONTAINERS=false    # --all: also containers that no unit starts
+FAIL_ON_ROOT=""         # --fail-on-root: "only" or "any"
+LOG_DIR_OPT=""
+LOGFILE=""
+POS_ARGS=()
+WANTED=()               # -c names, in the order given
+declare -A IS_WANTED=() # the same names as keys
+declare -A ANSWERED=()  # -c names that ended up in the report
+declare -A HAS_UNIT=()  # containers that belong to a unit found
+SEARCH_DIRS=()          # entries: "<mode>:<dir>", mode = recursive|users
+PRUNE_DIRS=()           # directories never descended into while scanning
+declare -A UNIT_PATH=() # unit file name -> path (first found wins, like Quadlet)
+UNIT_ORDER=()
+PS_NAME=() PS_UNIT=() PS_STATE=() PS_IMAGE=() PS_IMAGE_NAME=()
+PS_HELPER=()            # true for a pod's infra or service container
+LABELS_UNKNOWN=false    # some unit labels could not be read
+LOAD_ERR=""             # why load_containers failed
+PULL_PID=""             # running background `podman pull`
+RUN_TMP=""
+SCRATCH_CID=""
+SCRATCH_ERR=""
+OWNER_ID=""
+PODMAN_READY=false      # podman usable: cleanup may sweep scratch containers
+READ_FILE=""            # scratch_read results
+READ_STATUS=""
+READ_ERR=""
+PROBE_MECHANISM=""
+PROGRESS_SHOWN=false
+PRINTABLE=()            # printable() result
+LOG_FAILED=false
+LOG_FAIL_FLAG=""        # file twin of LOG_FAILED, visible from subshells
+OUT_FAILED=false         # a write to stdout failed
+OUT_FAIL_FLAG=""        # file twin of OUT_FAILED, visible from subshells
+RUN_COMPLETE=false
+INTERRUPTED=""
+HOST_USER="$(id -un 2>/dev/null || echo "")"
+HOST_UID="$(id -u)"
+
+root_only_containers=()
+root_mixed_containers=()
+nonroot_containers=()
+stopped_containers=()
+unknown_containers=()
+
+# ---------------------------------------------------------------------------
+# Output helpers
+# ---------------------------------------------------------------------------
+
+# Print usage. Exit code 0 goes to stdout, anything else to stderr.
+usage() {
+    local code="${1:-0}"
+    local text
+    text=$(cat <<EOF
+Usage: $PROG [options] [--] [quadlet_dir ...]
+
+Audit the runtime users of the containers behind Podman Quadlet units.
+
+With no directory, Quadlet's own search paths are scanned:
+  rootless: \$XDG_RUNTIME_DIR/containers/systemd, ~/.config/containers/systemd,
+            /etc/containers/systemd/users/\$UID, /etc/containers/systemd/users,
+            and the same two under /usr/share/containers/systemd (Podman 6)
+  root:     /run/containers/systemd, /etc/containers/systemd,
+            /usr/share/containers/systemd
+Directories given explicitly are scanned recursively, in the order given.
+
+Options:
+  -q, --quiet          Summary only (progress bar on a terminal)
+  -l, --log-to-file    Also write per-container detail to a timestamped log
+      --log-dir DIR    Log directory (implies -l). Default:
+                       \$ICU_LOG_DIR or ~/.local/share/inspect-container-users
+  -p, --pull           Pull images of non-running units that are missing locally
+  -a, --all            Also check containers that no unit starts
+  -c, --container NAME Check only this container (exact name; repeat for
+                       several). It need not belong to a unit
+      --fail-on-root   Exit 5 if a container runs only as root
+      --fail-on-root=any
+                       Exit 5 if a container has any process running as root
+  -V, --version        Show the version and exit
+  -h, --help           Show this help and exit
+
+Short options can be combined (e.g. -ql).
+
+Environment:
+  QUADLET_UNIT_DIRS    Colon-separated directories to scan instead, as in Quadlet
+  ICU_LOG_DIR          Default log directory
+  ICU_PODMAN_TIMEOUT   Seconds allowed per podman call (positive integer, default 60)
+  ICU_PULL_TIMEOUT     Seconds allowed per podman pull (positive integer, default 600)
+
+Exit status:
+  0  audit finished      1  fatal error      2  usage error
+  3  audit finished, but stdout or the log file could not be written completely
+  4  audit finished, but some units or -c names ended up under
+     "Unknown / check failed"
+  5  audit finished, and --fail-on-root found a container running as root
+     (if several apply: 3 before 5 before 4)
+  130/143/129/141  interrupted by SIGINT/SIGTERM/SIGHUP/SIGPIPE
+EOF
+)
+    if [[ "$code" -eq 0 ]]; then
+        printf '%s\n' "$text"
+    else
+        printf '%s\n' "$text" >&2
+    fi
+    exit "$code"
+}
+
+# Replace control characters with "?". Whoever built an image chooses its
+# /etc/passwd, scripts and user names; printed as they are, escape sequences in
+# them could rewrite this report on the terminal (or later, from the log).
+# Usage: printable text...  (sets PRINTABLE, one element per argument)
+printable() {
+    PRINTABLE=("${@//$CTRL_C0/?}")
+    PRINTABLE=("${PRINTABLE[@]//$CTRL_C1/?}")
+}
+
+die() {
+    clear_progress
+    printable "$*"
+    printf 'Error: %s\n' "${PRINTABLE[0]}" >&2
+    exit 1
+}
+
+warn() {
+    clear_progress
+    printable "$*"
+    printf 'Warning: %s\n' "${PRINTABLE[0]}" >&2
+}
+
+# Append lines to the log file, if logging. The first failed write (disk
+# full, directory removed, ...) is reported once and marks the log as
+# incomplete; later writes are skipped. Works from subshells too.
+log_write() {
+    [[ -n "$LOGFILE" ]] || return 0
+    [[ "$LOG_FAILED" == true || -e "$LOG_FAIL_FLAG" ]] && return 0
+    printable "$@"
+    if ! printf '%s\n' "${PRINTABLE[@]}" 2>/dev/null >> "$LOGFILE"; then
+        LOG_FAILED=true
+        : > "$LOG_FAIL_FLAG" 2>/dev/null
+        warn "writing to log file $LOGFILE failed; the log is incomplete from here on"
+    fi
+}
+
+log_incomplete() {
+    [[ "$LOG_FAILED" == true || ( -n "$LOG_FAIL_FLAG" && -e "$LOG_FAIL_FLAG" ) ]]
+}
+
+# Print lines to stdout. A failed write (disk full) is reported once and
+# makes the run exit with EXIT_OUTPUT_INCOMPLETE. Works from subshells too.
+emit() {
+    printable "$@"
+    printf '%s\n' "${PRINTABLE[@]}" 2>/dev/null && return 0
+    [[ "$OUT_FAILED" == true || ( -n "$OUT_FAIL_FLAG" && -e "$OUT_FAIL_FLAG" ) ]] && return 0
+    OUT_FAILED=true
+    [[ -n "$OUT_FAIL_FLAG" ]] && : > "$OUT_FAIL_FLAG" 2>/dev/null
+    warn "writing to standard output failed; the report is incomplete"
+}
+
+output_incomplete() {
+    [[ "$OUT_FAILED" == true || ( -n "$OUT_FAIL_FLAG" && -e "$OUT_FAIL_FLAG" ) ]]
+}
+
+utc_now() {
+    date -u +%Y-%m-%dT%H:%M:%SZ
+}
+
+# Per-container detail: to the log file (if any) and to stdout unless quiet.
+detail() {
+    log_write "$@"
+    if [[ "$QUIET" == false ]]; then
+        emit "$@"
+    fi
+}
+
+# Like detail(), but for a multi-line block read from stdin, with a prefix.
+detail_block() {
+    local prefix="${1:-}" line
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        detail "${prefix}${line}"
+    done
+}
+
+status() {
+    emit "$@"
+}
+
+# Progress bar: [=====     ] style, redrawn in place on stderr.
+# Usage: progress_bar current total [label]
+progress_bar() {
+    local current="$1" total="$2" label="${3:-}"
+    local width=30
+    local pct=$(( current * 100 / total ))
+    local filled=$(( current * width / total ))
+    local empty=$(( width - filled ))
+    local bar
+    bar="$(printf '%*s' "$filled" '' | tr ' ' '=')$(printf '%*s' "$empty" '')"
+    printf '\r  [%s] %3d%% (%d/%d) %s\e[K' "$bar" "$pct" "$current" "$total" "$label" >&2
+    PROGRESS_SHOWN=true
+}
+
+# Erase the progress bar line, but only if one was ever drawn.
+clear_progress() {
+    if [[ "$PROGRESS_SHOWN" == true ]]; then
+        printf '\r\e[K' >&2
+        PROGRESS_SHOWN=false
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Podman wrappers
+# ---------------------------------------------------------------------------
+
+# Run podman with a timeout so one wedged container cannot hang the audit.
+# stdin is /dev/null so podman can never block on a prompt (e.g. short-name
+# registry selection) until the timeout fires. --foreground keeps podman in
+# our process group, so Ctrl-C reaches it instead of waiting for the timeout.
+pm() {
+    timeout --foreground --kill-after=10 "$PODMAN_TIMEOUT" podman "$@" </dev/null
+}
+
+# Pull an image in the background and wait for it: bash runs traps only once a
+# foreground command ends, which for a pull could be minutes after a SIGTERM.
+# Output goes to a file; on_signal stops the pull.
+# Usage: pm_pull image output-file
+pm_pull() {
+    local rc=0
+    timeout --kill-after=10 "$PULL_TIMEOUT" podman pull "$1" </dev/null >"$2" 2>&1 &
+    PULL_PID=$!
+    wait "$PULL_PID" || rc=$?
+    PULL_PID=""
+    return "$rc"
+}
+
+# Identity of a live process as "<pid>:<start time>" (/proc/<pid>/stat
+# field 22, clock ticks since boot), so a recycled PID never matches.
+# Usage: proc_identity pid
+proc_identity() {
+    local pid="$1" stat rest
+    local -a f
+    [[ -r "/proc/$pid/stat" ]] || return 1
+    stat="$(<"/proc/$pid/stat")" 2>/dev/null || return 1
+    rest="${stat##*) }"            # comm may contain spaces and ')'
+    read -r -a f <<<"$rest"
+    [[ -n "${f[19]:-}" ]] || return 1
+    printf '%s:%s' "$pid" "${f[19]}"
+}
+
+# Print the host uid that uid 0 of a container maps to, given the container's
+# main process; nothing if it cannot be read.
+# Usage: host_uid_of_root pid
+host_uid_of_root() {
+    [[ "$1" =~ ^[1-9][0-9]*$ ]] || return 0
+    awk '$1 == 0 { print $2; exit }' "/proc/$1/uid_map" 2>/dev/null
+    return 0
+}
+
+# Print the uid of a host user as `podman top` shows it (name, or uid if it has
+# no name); nothing if unknown.
+# Usage: host_uid_of user-or-uid
+host_uid_of() {
+    if [[ "$1" =~ ^[0-9]+$ ]]; then printf '%s' "$1"; else id -u -- "$1" 2>/dev/null; fi
+    return 0
+}
+
+# Print "<full id>|<value of label KEY>|<helper>|eol" for each container ref
+# given. helper is "true" for a pod's infra or service container; the marker
+# tells a complete line from one cut off when podman is killed.
+# Labels come from `container inspect` (.Config.Labels is a map in every
+# Podman version); `ps --format '{{.Labels}}'` is a map in 5.x but a flat
+# string in 6.x, so indexing it breaks across versions. A ref that vanished
+# makes podman exit non-zero but the others are still printed, so the exit
+# status is ignored; callers treat a missing line as "no label".
+# Usage: container_labels key ref...
+container_labels() {
+    local key="$1"
+    shift
+    [[ $# -gt 0 ]] || return 0
+    pm container inspect --format "{{.ID}}|{{index .Config.Labels \"$key\"}}|{{or .IsInfra .IsService}}|eol" "$@" 2>/dev/null
+    return 0
+}
+
+# Remove scratch containers by owner label.
+#   self:  every scratch container of this run, including one whose
+#          `podman create` was interrupted before its ID was recorded.
+#   stale: scratch containers whose owning run no longer exists (killed,
+#          OOM, reboot). A concurrent run's containers are left alone.
+# Usage: sweep_scratch self|stale
+sweep_scratch() {
+    local which="$1" out id owner eol pid err="$RUN_TMP/sweep.err"
+    local -a ids=() cands=()
+    if ! out="$(pm ps -a --no-trunc --filter "label=$SCRATCH_LABEL" --format '{{.ID}}' 2>"$err")"; then
+        warn "could not list scratch containers to clean up: $(head -n1 "$err")"
+        return 0
+    fi
+    mapfile -t cands < <(printf '%s\n' "$out")
+    [[ -n "${cands[*]}" ]] || return 0
+    while IFS='|' read -r id owner _ eol; do
+        [[ -n "$id" && "$eol" == eol ]] || continue
+        if [[ "$which" == self ]]; then
+            [[ "$owner" == "$OWNER_ID" ]] && ids+=("$id")
+        else
+            [[ "$owner" == "$OWNER_ID" ]] && continue
+            pid="${owner%%:*}"
+            if [[ "$pid" =~ ^[0-9]+$ ]] && [[ "$(proc_identity "$pid")" == "$owner" ]]; then
+                continue    # owner still running
+            fi
+            ids+=("$id")
+        fi
+    done < <(container_labels "$OWNER_LABEL_KEY" "${cands[@]}")
+    [[ ${#ids[@]} -gt 0 ]] || return 0
+    if ! pm rm -f -v "${ids[@]}" >/dev/null 2>"$err"; then
+        warn "could not remove ${#ids[@]} scratch container(s); the next run tries again: $(head -n1 "$err")"
+    elif [[ "$which" == stale ]]; then
+        warn "removed ${#ids[@]} scratch container(s) left behind by an interrupted earlier run"
+    fi
+}
+
+# Remove work directories of runs that were killed before they could clean up
+# (kill -9, OOM). They can hold the environment, and so the secrets, of a
+# container. A concurrent run's directory is left alone, as is one without a
+# readable owner.
+sweep_work_dirs() {
+    local d owner pid
+    for d in "${TMPDIR:-/tmp}"/inspect-container-users.*; do
+        [[ -d "$d" && ! -L "$d" && -O "$d" && -r "$d/owner" && "$d" != "$RUN_TMP" ]] || continue
+        owner="$(<"$d/owner")"
+        pid="${owner%%:*}"
+        [[ "$owner" =~ ^[0-9]+:[0-9]+$ && "$(proc_identity "$pid")" != "$owner" ]] || continue
+        rm -rf -- "$d" || warn "could not remove $d, left behind by an interrupted earlier run"
+    done
+}
+
+# Remove the current scratch container (if any), including its volumes. The ID
+# is forgotten even if removal fails, so a later read can never hit the wrong
+# image; sweep_scratch retries by label at the end of the run.
+scratch_remove() {
+    if [[ -n "$SCRATCH_CID" ]]; then
+        pm rm -f -v "$SCRATCH_CID" >/dev/null 2>&1
+        SCRATCH_CID=""
+    fi
+    return 0
+}
+
+# Create a never-started scratch container from an image so files can be
+# copied out of it without executing anything from the image.
+# Usage: scratch_create image  (sets SCRATCH_CID, or SCRATCH_ERR on failure)
+scratch_create() {
+    local image="$1" errfile="$RUN_TMP/create.err" cid
+    scratch_remove
+    SCRATCH_ERR=""
+    if ! cid=$(pm create --pull=never --network=none --image-volume=ignore \
+            --log-driver=none --label "$SCRATCH_LABEL" \
+            --label "$OWNER_LABEL_KEY=$OWNER_ID" \
+            --entrypoint "$NEVER_RUN_ENTRYPOINT" "$image" 2>"$errfile"); then
+        SCRATCH_ERR="$(<"$errfile")"
+        return 1
+    fi
+    SCRATCH_CID="$(tail -n1 <<<"$cid")"
+    [[ -n "$SCRATCH_CID" ]]
+}
+
+# Copy a path out of the scratch container and extract its contents
+# (capped at MAX_EXTRACT_BYTES) into a temp file, reused by the next call. podman cp archives a
+# symlink as a link, so a lone symlink is followed inside the image.
+# Sets (no stdout, so callers keep the status):
+#   READ_FILE    temp file with the extracted contents
+#   READ_STATUS  ok | truncated | missing | error
+#   READ_ERR     reason, for error
+# Usage: scratch_read path [tar-wildcard]
+scratch_read() {
+    local src="$1" pattern="${2:-}"
+    local arc="$RUN_TMP/cp.tar" err="$RUN_TMP/cp.err"
+    local rc size listing target hops=0
+    local -a st=()
+    local -a tar_args=(-xOf "$arc")
+    [[ -n "$pattern" ]] && tar_args+=(--wildcards "$pattern")
+    READ_FILE="$RUN_TMP/extract"
+    READ_STATUS=error
+    READ_ERR=""
+    : > "$READ_FILE"
+
+    while :; do
+        pm cp "$SCRATCH_CID:$src" - 2>"$err" | head -c "$MAX_ARCHIVE_BYTES" > "$arc"
+        st=("${PIPESTATUS[@]}")
+        rc="${st[0]}"
+        if [[ "${st[1]}" -ne 0 ]]; then
+            READ_ERR="cannot write to $RUN_TMP (disk full?)"
+            return 0
+        fi
+        size="$(stat -c %s "$arc" 2>/dev/null || echo 0)"
+        # A non-zero status with a full archive is head closing the pipe.
+        if [[ "$rc" -ne 0 && "$size" -lt "$MAX_ARCHIVE_BYTES" ]]; then
+            if [[ "$rc" -eq 124 || "$rc" -eq 137 ]]; then
+                READ_ERR="podman cp timed out after ${PODMAN_TIMEOUT}s"
+            elif grep -qi 'no such file or directory' "$err" 2>/dev/null; then
+                READ_STATUS=missing
+            else
+                READ_ERR="$(grep -m1 -v '^[[:space:]]*$' "$err" 2>/dev/null)"
+                READ_ERR="${READ_ERR:-podman cp exited $rc}"
+            fi
+            return 0
+        fi
+        [[ "$size" -lt "$MAX_ARCHIVE_BYTES" ]] || break
+        if ! listing="$(tar -tvf "$arc" 2>/dev/null)"; then
+            READ_ERR="podman cp returned an incomplete or invalid archive"
+            return 0
+        fi
+        [[ -z "$pattern" ]] || break
+        [[ "$listing" == l* && "$listing" != *$'\n'* && "$listing" == *' -> '* ]] || break
+        hops=$((hops + 1))
+        if [[ "$hops" -gt "$MAX_LINK_HOPS" ]]; then
+            READ_ERR="too many levels of symbolic links at $1"
+            return 0
+        fi
+        target="${listing#* -> }"
+        [[ "$target" == /* ]] || target="${src%/*}/$target"
+        src="$target"
+    done
+
+    tar "${tar_args[@]}" 2>/dev/null | head -c "$((MAX_EXTRACT_BYTES + 1))" > "$READ_FILE"
+    st=("${PIPESTATUS[@]}")
+    if [[ "${st[1]}" -ne 0 ]]; then
+        READ_ERR="cannot write to $RUN_TMP (disk full?)"
+        return 0
+    fi
+    if [[ "$(stat -c %s "$READ_FILE")" -gt "$MAX_EXTRACT_BYTES" || "$size" -ge "$MAX_ARCHIVE_BYTES" ]]; then
+        truncate -s "$MAX_EXTRACT_BYTES" "$READ_FILE" 2>/dev/null
+        READ_STATUS=truncated
+    else
+        READ_STATUS=ok
+    fi
+}
+
+# Header/footer that make a partial log recognizable as such.
+log_header() {
+    log_write "# inspect-container-users log" \
+        "# Started:  $(utc_now)" \
+        "# Host:     $(uname -n 2>/dev/null)  user: ${HOST_USER:-?} (uid $HOST_UID)" \
+        ""
+}
+
+log_footer() {
+    local rc="$1"
+    [[ -n "$LOGFILE" ]] || return 0
+    if [[ "$RUN_COMPLETE" == true ]]; then
+        log_write "" "# Run completed: $(utc_now)"
+    elif [[ -n "$INTERRUPTED" ]]; then
+        log_write "" "# RUN INCOMPLETE: interrupted by SIG$INTERRUPTED at $(utc_now) -- results above are partial"
+    else
+        log_write "" "# RUN INCOMPLETE: exited with status $rc at $(utc_now) -- results above are partial"
+    fi
+}
+
+cleanup() {
+    local rc="${1:-$?}"
+    clear_progress
+    if [[ "$PODMAN_READY" == true ]]; then
+        scratch_remove
+        sweep_scratch self
+    fi
+    log_footer "$rc"
+    [[ -n "$RUN_TMP" && -d "$RUN_TMP" ]] && rm -rf -- "$RUN_TMP"
+}
+
+# Usage: on_signal NAME exit-status
+on_signal() {
+    trap - EXIT INT TERM HUP PIPE
+    INTERRUPTED="$1"
+    if [[ -n "$PULL_PID" ]]; then
+        kill -TERM "$PULL_PID" 2>/dev/null    # timeout passes it on to podman
+        wait "$PULL_PID" 2>/dev/null
+    fi
+    cleanup "$2"
+    exit "$2"
+}
+
+# ---------------------------------------------------------------------------
+# Quadlet unit discovery and parsing
+# ---------------------------------------------------------------------------
+
+# Build find(1) arguments that prune PRUNE_DIRS, into the named array. In mode
+# "users", per-UID subdirectories are pruned too (they are other users' units;
+# our own is listed separately).
+# Usage: prune_args array mode dir
+prune_args() {
+    local -n _out="$1"
+    local d
+    _out=()
+    for d in "${PRUNE_DIRS[@]}"; do
+        _out+=(-path "$d" -prune -o)
+    done
+    [[ "$2" == users ]] && _out+=(-path "$3/[0-9]*" -prune -o)
+    return 0
+}
+
+# Register Quadlet unit files (.container/.kube/.image/.build) from one directory.
+# First occurrence of a file name wins, matching Quadlet's precedence.
+# Dangling symlinks are registered as well, to be reported as unreadable.
+# Usage: add_units_from recursive|users dir
+add_units_from() {
+    local mode="$1" dir="$2" f name line errfile="$RUN_TMP/find.err"
+    local -a prune=()
+    [[ -d "$dir" ]] || return 0
+    prune_args prune "$mode" "$dir"
+    while IFS= read -r -d '' f; do
+        name="${f##*/}"
+        [[ -n "${UNIT_PATH[$name]+x}" ]] && continue
+        UNIT_PATH[$name]="$f"
+        UNIT_ORDER+=("$name")
+    done < <(find -L "$dir" "${prune[@]}" \( -type f -o -type l \) \
+                \( -name '*.container' -o -name '*.kube' -o -name '*.image' -o -name '*.build' \) \
+                -print0 2>"$errfile" | sort -z)
+    # Unreadable subdirectories or symlink loops mean units may be missing.
+    while IFS= read -r line; do
+        [[ -n "$line" ]] && warn "while scanning $dir: ${line#find: } (units there are not audited)"
+    done < "$errfile"
+}
+
+# Print the drop-in .conf files that apply to a unit, one per line, in the
+# order Quadlet applies them (sorted by file name). Directories, most
+# specific first: <unit>.d/, the dash-truncated <prefix>-.<type>.d/ (for
+# foo-bar-baz.container: foo-bar-.container.d/, foo-.container.d/), then
+# <type>.d/. A file name in a higher-priority search directory, or in a
+# more specific drop-in directory, shadows the same name elsewhere.
+unit_dropins() {
+    local name="$1" type="${1##*.}" stem="${1%.*}"
+    local entry mode dir f parent p idx=0 r=1
+    local -A rank_of=()
+    local -a prune=()
+    rank_of["$name.d"]=0
+    p="$stem"
+    while [[ "$p" == *-* ]]; do
+        p="${p%-*}"
+        [[ -n "$p" ]] && rank_of["$p-.$type.d"]=$r
+        r=$((r + 1))
+    done
+    rank_of["$type.d"]=$r
+    for entry in "${SEARCH_DIRS[@]}"; do
+        mode="${entry%%:*}"
+        dir="${entry#*:}"
+        idx=$((idx + 1))
+        [[ -d "$dir" ]] || continue
+        prune_args prune "$mode" "$dir"
+        while IFS= read -r -d '' f; do
+            parent="${f%/*}"
+            parent="${parent##*/}"
+            [[ -n "${rank_of[$parent]+x}" ]] || continue
+            printf '%d\t%d\t%s\t%s\n' "$idx" "${rank_of[$parent]}" "${f##*/}" "$f"
+        done < <(find -L "$dir" "${prune[@]}" \( -type f -o -type l \) -name '*.conf' \
+                    -print0 2>/dev/null)
+    done | sort -t $'\t' -k1,1n -k2,2n -k4,4 \
+         | awk -F'\t' '!seen[$3]++ { print $3 "\t" $4 }' \
+         | sort -t $'\t' -k1,1 | cut -f2-
+}
+
+# Print the unit file and drop-ins of a unit that cannot be read.
+# Usage: unit_unreadable unit-file-name
+unit_unreadable() {
+    local name="$1" f
+    [[ -r "${UNIT_PATH[$name]}" ]] || printf '%s\n' "${UNIT_PATH[$name]}"
+    while IFS= read -r f; do
+        [[ -n "$f" && ! -r "$f" ]] && printf '%s\n' "$f"
+    done < <(unit_dropins "$name")
+}
+
+# Read a key from systemd-style unit files the way systemd does: only
+# within the given [Section], whole-line comments (# or ;) only, backslash
+# line continuations joined, surrounding double quotes removed, and the
+# LAST assignment across all files wins. Prints nothing if never set.
+# Usage: unit_get Section Key file...
+unit_get() {
+    local section="$1" key="$2"
+    shift 2
+    awk -v want_sect="$section" -v want_key="$key" '
+        FNR == 1 { sect = ""; buf = "" }
+        { sub(/\r$/, "") }
+        buf == "" && /^[ \t]*[#;]/ { next }
+        /\\$/ { buf = buf substr($0, 1, length($0) - 1) " "; next }
+        { line = buf $0; buf = "" }
+        line ~ /^[ \t]*$/ { next }
+        line ~ /^[ \t]*\[[^]]*\][ \t]*$/ {
+            s = line; gsub(/^[ \t]*\[|\][ \t]*$/, "", s); sect = s; next
+        }
+        sect == want_sect {
+            eq = index(line, "=")
+            if (eq == 0) next
+            k = substr(line, 1, eq - 1); gsub(/^[ \t]+|[ \t]+$/, "", k)
+            if (k != want_key) next
+            v = substr(line, eq + 1); gsub(/^[ \t]+|[ \t]+$/, "", v)
+            if (v ~ /^".*"$/) v = substr(v, 2, length(v) - 2)
+            val = v; found = 1
+        }
+        END { if (found) print val }
+    ' "$@"
+}
+
+# Value of Section/Key for a registered unit, including its drop-ins.
+# Prints nothing and returns 1 if any of those files cannot be read: a
+# partial read would silently yield a wrong or default value.
+# Usage: unit_value unit-file-name Section Key
+unit_value() {
+    local name="$1" section="$2" key="$3"
+    local -a files=("${UNIT_PATH[$name]}")
+    local f
+    while IFS= read -r f; do
+        [[ -n "$f" ]] && files+=("$f")
+    done < <(unit_dropins "$name")
+    for f in "${files[@]}"; do
+        [[ -r "$f" ]] || return 1
+    done
+    unit_get "$section" "$key" "${files[@]}"
+}
+
+# Resolve an Image= value to a real image reference. Quadlet allows
+# Image=foo.image and Image=foo.build, which name other Quadlet units.
+# Returns 1 if a referenced unit is missing or names no image.
+resolve_image() {
+    local ref="$1" v=""
+    case "$ref" in
+        *.image)
+            [[ -n "${UNIT_PATH[$ref]+x}" ]] || return 1
+            v="$(unit_value "$ref" Image ImageTag)"
+            [[ -z "$v" ]] && v="$(unit_value "$ref" Image Image)"
+            ;;
+        *.build)
+            [[ -n "${UNIT_PATH[$ref]+x}" ]] || return 1
+            v="$(unit_value "$ref" Build ImageTag)"
+            ;;
+        *)
+            v="$ref"
+            ;;
+    esac
+    [[ -n "$v" ]] || return 1
+    printf '%s' "$v"
+}
+
+# ---------------------------------------------------------------------------
+# Container lookup
+# ---------------------------------------------------------------------------
+
+# Snapshot all containers: name, systemd unit label, state, image. Returns
+# 1 with LOAD_ERR set, keeping the previous snapshot, if podman fails. Sets
+# LABELS_UNKNOWN if a container that still exists did not yield its label:
+# "no container for this unit" cannot be concluded then.
+load_containers() {
+    local out n i id s im in err="$RUN_TMP/ps.err" ref u h eol rc
+    local -A unit_of=() helper_of=()
+    local -a ids=() names=() states=() images=() image_names=()
+    # stderr kept apart: podman WARN lines must not be parsed as containers.
+    if ! out="$(pm ps -a --no-trunc \
+        --format '{{.Names}}|{{.ID}}|{{.State}}|{{.ImageID}}|{{.Image}}' 2>"$err")"; then
+        LOAD_ERR="podman ps failed: $(<"$err")"
+        return 1
+    fi
+    # printf, not a here-string: bash spools large ones to a temp file, and if
+    # that fails the loop silently reads nothing.
+    while IFS='|' read -r n id s im in; do
+        [[ -z "$n" ]] && continue
+        names+=("$n")
+        states+=("$s")
+        images+=("$im")
+        image_names+=("$in")
+        ids+=("$id")
+    done < <(printf '%s\n' "$out")
+    while IFS='|' read -r ref u h eol; do
+        [[ -n "$ref" && "$eol" == eol ]] && unit_of[$ref]="$u" && helper_of[$ref]="$h"
+    done < <(container_labels PODMAN_SYSTEMD_UNIT "${ids[@]}")
+    PS_NAME=("${names[@]}") PS_STATE=("${states[@]}") PS_IMAGE=("${images[@]}") PS_UNIT=() PS_HELPER=()
+    PS_IMAGE_NAME=("${image_names[@]}")
+    LABELS_UNKNOWN=false
+    for i in "${!ids[@]}"; do
+        PS_UNIT[i]="${unit_of[${ids[i]}]:-}"
+        PS_HELPER[i]="${helper_of[${ids[i]}]:-}"
+        [[ -n "${unit_of[${ids[i]}]+x}" || "$LABELS_UNKNOWN" == true ]] && continue
+        rc=0
+        pm container exists "${ids[i]}" 2>/dev/null || rc=$?
+        [[ "$rc" -eq 1 ]] || LABELS_UNKNOWN=true    # 1 = removed meanwhile
+    done
+    return 0
+}
+
+# Print the PS_* indexes of the container(s) belonging to a unit.
+# Usage: find_containers service-name-without-suffix container-name-from-unit
+#        find_containers service-name-without-suffix "" kube
+find_containers() {
+    local base="$1" cname="$2" kind="${3:-container}" i want found=false
+    for i in "${!PS_NAME[@]}"; do
+        if [[ "$base" == *@ ]]; then
+            # Template unit foo@.container -> instances foo@<x>.service
+            [[ "${PS_UNIT[$i]}" == "${base}"?*.service ]] || continue
+        else
+            [[ "${PS_UNIT[$i]}" == "${base}.service" ]] || continue
+        fi
+        [[ "$kind" == kube && "${PS_HELPER[$i]}" == true ]] && continue
+        printf '%s\n' "$i"
+        found=true
+    done
+    [[ "$found" == true || "$kind" == kube ]] && return 0
+
+    # No labeled container: fall back to the expected container name.
+    [[ "$base" == *@ ]] && return 0
+    if [[ -n "$cname" ]]; then
+        want="${cname//%N/$base}"
+        [[ "$want" == *%* ]] && return 0    # unexpanded systemd specifier
+    else
+        want="systemd-$base"                # Quadlet's default ContainerName
+    fi
+    for i in "${!PS_NAME[@]}"; do
+        [[ "${PS_NAME[$i]}" == "$want" ]] && printf '%s\n' "$i"
+    done
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# Image and live checks
+# ---------------------------------------------------------------------------
+
+# Report /etc/passwd and Config.User for an image. Leaves the scratch
+# container in place for a later privilege-drop probe.
+# Usage: image_checks image-ref-or-id
+image_checks() {
+    local target="$1" config_user err="$RUN_TMP/inspect.err"
+
+    detail "--- /etc/passwd (from image, read without running it) ---"
+    if scratch_create "$target"; then
+        scratch_read /etc/passwd
+        case "$READ_STATUS" in
+            ok|truncated)
+                if [[ -s "$READ_FILE" ]]; then
+                    detail_block "" < "$READ_FILE"
+                    [[ "$READ_STATUS" == truncated ]] \
+                        && detail "(output truncated at $MAX_EXTRACT_BYTES bytes)"
+                else
+                    detail "(image /etc/passwd is empty)"
+                fi
+                ;;
+            missing) detail "(image has no /etc/passwd)" ;;
+            *)       detail "(failed to read /etc/passwd from image: $READ_ERR)" ;;
+        esac
+    else
+        detail "(could not create scratch container: ${SCRATCH_ERR:-unknown error})"
+    fi
+    detail ""
+
+    detail "--- Config.User (image launch-time default; does NOT reflect an"
+    detail "    internal setpriv/gosu/su-exec/s6 drop -- see live user check) ---"
+    if config_user="$(pm image inspect --format '{{.Config.User}}' "$target" 2>"$err")"; then
+        detail "${config_user:-(unset -- defaults to root)}"
+    else
+        detail "(failed to inspect image: $(<"$err"))"
+    fi
+    detail ""
+}
+
+# Probe the image (and the live container's environment) for a known
+# privilege-drop convention. Uses the current scratch container.
+# Prints details via detail() and stores the mechanism name in
+# PROBE_MECHANISM (not echoed: detail() output would be captured with it).
+# Usage: probe_mechanism image-id container-id
+probe_mechanism() {
+    local target="$1" cid="$2"
+    local scripts="$RUN_TMP/probe.scripts" envs="$RUN_TMP/probe.env"
+    local img_env="$RUN_TMP/probe.imgenv" execs="$RUN_TMP/probe.exec"
+    local src spec path pattern kind word first="" image_path d
+    local -a sources=("${PROBE_SOURCES[@]}") failures=() path_dirs=()
+
+    : > "$scripts"
+    : > "$envs"
+
+    # Environment: baked into the image, plus what the unit actually passes.
+    if pm image inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$target" \
+            > "$img_env" 2>/dev/null; then
+        cat "$img_env" >> "$envs"
+    else
+        : > "$img_env"
+        failures+=("image environment")
+    fi
+    pm container inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" \
+        >> "$envs" 2>/dev/null || failures+=("container environment")
+
+    # Scripts: whatever Entrypoint/Cmd point at, plus well-known locations.
+    # A bare executable name (e.g. docker-entrypoint.sh) is looked up in the
+    # image's PATH, as the runtime would.
+    if pm image inspect \
+            --format '{{range .Config.Entrypoint}}E {{println .}}{{end}}{{range .Config.Cmd}}C {{println .}}{{end}}' \
+            "$target" > "$execs" 2>/dev/null; then
+        while IFS=' ' read -r kind word; do
+            [[ -n "$word" && "$word" != *[[:space:]]* ]] || continue
+            [[ -z "$first" && "$kind" == E ]] && first="$word"
+            [[ "$word" == /* ]] && sources+=("$word|")
+        done < "$execs"
+        if [[ -z "$first" ]]; then
+            read -r kind first < <(grep -m1 '^C ' "$execs")
+        fi
+    else
+        failures+=("image Entrypoint/Cmd")
+    fi
+    if [[ -n "$first" && "$first" != */* ]]; then
+        image_path="$(grep -m1 '^PATH=' "$img_env")"
+        image_path="${image_path#PATH=}"
+        IFS=':' read -r -a path_dirs <<<"${image_path:-$DEFAULT_IMAGE_PATH}"
+        for d in "${path_dirs[@]}"; do
+            [[ "$d" == /* ]] && sources+=("${d%/}/$first|")
+        done
+    fi
+
+    if [[ -n "$SCRATCH_CID" ]]; then
+        for spec in "${sources[@]}"; do
+            path="${spec%%|*}"
+            pattern="${spec#*|}"
+            scratch_read "$path" "$pattern"
+            if [[ "$READ_STATUS" == error ]]; then
+                failures+=("$path ($READ_ERR)")
+                continue
+            fi
+            # grep -I skips binaries (tini, s6-svscan, shells, ...); drop
+            # whole-line comments to cut false positives.
+            if grep -qI '' "$READ_FILE" 2>/dev/null; then
+                [[ "$READ_STATUS" == truncated ]] \
+                    && failures+=("$path (only the first $MAX_EXTRACT_BYTES bytes)")
+                grep -vE '^[[:space:]]*#' "$READ_FILE" >> "$scripts"
+            fi
+        done
+    else
+        failures+=("image files (no scratch container)")
+    fi
+
+    detail ""
+    detail "  -- Privilege-drop mechanism probe --"
+    if [[ ${#failures[@]} -gt 0 ]]; then
+        detail "  WARNING: could not read ${#failures[@]} source(s); a negative result is not conclusive:"
+        printf '%s\n' "${failures[@]}" | head -n 5 | detail_block "    "
+    fi
+    if grep -qE "^P[UG]ID=" "$envs" || grep -qE "$RE_PUID" "$scripts"; then
+        detail "  Found PUID/PGID reference(s) -- likely an s6-overlay/linuxserver.io-style"
+        detail "  image. Use Environment=PUID=... / Environment=PGID=... in the Quadlet,"
+        detail "  NOT User= (a direct User= override can skip the init logic that expects"
+        detail "  to start as root and configure/drop privileges itself)."
+        detail "  Matching line(s):"
+        { grep -E "^P[UG]ID=" "$envs"; grep -E "$RE_PUID" "$scripts"; } \
+            | head -n 5 | detail_block "    "
+        PROBE_MECHANISM="PUID/PGID"
+    elif grep -qE "$RE_DROP" "$scripts"; then
+        detail "  Found a setpriv/gosu/su-exec/s6-setuidgid style privilege drop."
+        detail "  Root may be only the supervisor/entrypoint -- check whether the image"
+        detail "  supports a user override, and re-run 'podman top $cname user huser'"
+        detail "  to confirm root is not just a startup-timing artifact."
+        detail "  Matching line(s):"
+        grep -E "$RE_DROP" "$scripts" | head -n 5 | detail_block "    "
+        PROBE_MECHANISM="setpriv/gosu"
+    elif [[ ${#failures[@]} -gt 0 ]]; then
+        detail "  No convention found in what could be read -- re-run, or inspect manually."
+        PROBE_MECHANISM="unknown (probe incomplete)"
+    elif [[ ! -s "$scripts" && ! -s "$envs" ]]; then
+        detail "  (nothing to inspect -- no entrypoint scripts or environment found)"
+        PROBE_MECHANISM="unknown"
+    else
+        detail "  No known PUID/PGID or privilege-drop convention detected. This MAY be a"
+        detail "  plain entrypoint with no drop logic -- try User=<uid>:<gid> (optionally"
+        detail "  with UserNS=keep-id) in the Quadlet, but verify manually first."
+        PROBE_MECHANISM="unclear/manual review"
+    fi
+    detail ""
+}
+
+# Handle a unit whose container is not running (or does not exist).
+# Usage: handle_not_running label image-or-empty image_ref reason
+handle_not_running() {
+    local label="$1" image="$2" image_ref="$3" reason="$4"
+
+    detail "Container state: $reason"
+    if [[ "$image_ref" == Rootfs=* ]]; then
+        detail "(the unit uses $image_ref: there is no image to look into)"
+        stopped_containers+=("$label ($image_ref, $reason)")
+        detail ""
+        return
+    fi
+    if [[ -z "$image" ]]; then
+        detail "(cannot resolve image reference '$image_ref' to an image)"
+        stopped_containers+=("$label (image: $image_ref, $reason, image unresolved)")
+        detail ""
+        return
+    fi
+
+    local rc=0
+    pm image exists "$image" 2>/dev/null || rc=$?
+    if [[ "$rc" -ne 0 && "$rc" -ne 1 ]]; then
+        # 125 = podman error, 124/137 = timeout: presence is unknown, so
+        # neither pull nor claim the image is missing.
+        detail "(could not check whether image '$image' exists locally: podman exited $rc)"
+        stopped_containers+=("$label (image: $image, $reason, image check failed)")
+        detail ""
+        return
+    fi
+    if [[ "$rc" -eq 1 ]]; then
+        if [[ "$AUTO_PULL" == true ]]; then
+            detail "(Image not present locally, pulling...)"
+            rc=0
+            pm_pull "$image" "$RUN_TMP/pull.out" || rc=$?
+            detail_block "  " < "$RUN_TMP/pull.out"
+            if [[ "$rc" -ne 0 ]]; then
+                detail "Failed to pull image '$image'."
+                stopped_containers+=("$label (image: $image, $reason, pull failed)")
+                detail ""
+                return
+            fi
+        else
+            detail "(Image not available locally -- use -p/--pull to pull it.)"
+            stopped_containers+=("$label (image: $image, $reason, image not pulled)")
+            detail ""
+            return
+        fi
+    fi
+
+    image_checks "$image"
+    scratch_remove
+    stopped_containers+=("$label (image: $image, $reason)")
+}
+
+# Full check of one running container.
+# Usage: inspect_running ps-index unit-name image image_ref
+inspect_running() {
+    local idx="$1" unit="$2" image="$3" image_ref="$4"
+    local cname="${PS_NAME[$idx]}" image_id="${PS_IMAGE[$idx]}"
+    local err="$RUN_TMP/ctr.err" info cid="" state="" started="" pid="" age recent=""
+    local tag_id stale="" top_out top_err pairs display="" state_now
+    local root_uid c h uid is_root is_self=false has_root=false has_other=false
+
+    # Re-read the container now rather than trusting the snapshot: Quadlet
+    # recreates a restarted container with a new ID (and, after an
+    # auto-update, a new image), or it may have stopped. Everything below
+    # addresses this exact container by ID. StartedAt comes back as Unix
+    # seconds, so no timezone/format parsing is involved.
+    if ! info="$(pm container inspect \
+            --format '{{.ID}}|{{.State.Status}}|{{.Image}}|{{.State.StartedAt.Unix}}|{{.State.Pid}}' \
+            "$cname" 2>"$err")"; then
+        detail "-------------------------------------------------------------------"
+        detail "Container:     $cname"
+        if grep -qi 'no such container' "$err"; then
+            detail "Container disappeared after the container list was read (restarting or removed)."
+            unknown_containers+=("$cname (unit: $unit, container disappeared during audit -- re-run)")
+        else
+            detail "Failed to inspect container: $(<"$err")"
+            unknown_containers+=("$cname (unit: $unit, container inspect failed)")
+        fi
+        detail ""
+        return
+    fi
+    IFS='|' read -r cid state image_id started pid <<<"$(tail -n1 <<<"$info")"
+    if [[ "$state" != running ]]; then
+        detail "-------------------------------------------------------------------"
+        detail "Container:     $cname"
+        handle_not_running "$cname (unit: $unit)" "$image" "$image_ref" \
+            "state: ${state:-unknown}, changed during audit"
+        return
+    fi
+    root_uid="$(host_uid_of_root "$pid")"
+    if [[ "$started" =~ ^[0-9]+$ && "$started" -gt 0 ]]; then
+        age=$(( $(date +%s) - started ))
+        if [[ "$age" -lt 0 ]]; then
+            # The clock was stepped back since the start (e.g. NTP after boot).
+            recent=", start time is in the future (clock changed?)"
+        elif [[ "$age" -lt "$RECENT_START_SECS" ]]; then
+            recent=", started ${age}s ago"
+        fi
+    fi
+
+    detail "Container:     $cname (running)"
+    [[ "$image_ref" == Rootfs=* ]] || detail "Running image: ${image_id:0:12}"
+    if [[ -n "$image" ]] && tag_id="$(pm image inspect --format '{{.Id}}' "$image" 2>/dev/null)" \
+            && [[ -n "$tag_id" && -n "$image_id" && "$tag_id" != "$image_id"* && "$image_id" != "$tag_id"* ]]; then
+        detail "NOTE: '$image' now points to ${tag_id:0:12}; the container still runs"
+        detail "      ${image_id:0:12}. Results below describe the RUNNING image."
+        stale=", image updated since start"
+    fi
+    detail "-------------------------------------------------------------------"
+
+    if [[ "$image_ref" == Rootfs=* ]]; then
+        detail "(the unit uses $image_ref: there is no image to look into)"
+        detail ""
+    else
+        image_checks "${image_id:-$image}"
+    fi
+
+    detail "--- Live user (actual running processes: container user -> host user) ---"
+    if ! top_out="$(pm top "$cid" user huser 2>"$err")"; then
+        top_err="$(<"$err")"
+        if ! state_now="$(pm container inspect --format '{{.State.Status}}' "$cid" 2>/dev/null)"; then
+            detail "Container was removed or replaced during the audit."
+            unknown_containers+=("$cname (unit: $unit, container restarted or removed during audit -- re-run)")
+        elif [[ "$state_now" != running ]]; then
+            detail "Container stopped during the audit (state: $state_now)."
+            stopped_containers+=("$cname (unit: $unit) (image: ${image:-$image_ref}, state: $state_now, changed during audit)")
+        else
+            detail "Failed to query live process user: $top_err"
+            unknown_containers+=("$cname (unit: $unit, podman top failed)")
+        fi
+        scratch_remove
+        detail ""
+        return
+    fi
+    detail_block "" <<<"$top_out"
+
+    # Rows follow the USER/HUSER header; anything before it is not data.
+    if ! grep -qE '^[[:space:]]*USER[[:space:]]+HUSER([[:space:]]|$)' <<<"$top_out"; then
+        detail "Unexpected 'podman top' output (no USER/HUSER header)."
+        unknown_containers+=("$cname (unit: $unit, unexpected podman top output)")
+        scratch_remove
+        detail ""
+        return
+    fi
+    pairs="$(awk 'hdr && NF >= 1 { print $1 "\t" (NF >= 2 ? $2 : "?") }
+                  !hdr && $1 == "USER" && $2 == "HUSER" { hdr = 1 }' <<<"$top_out" | sort -u)"
+    # The name of a container user comes from the container's /etc/passwd, where
+    # uid 0 can have any name and "root" any uid. So root is whoever has the host
+    # uid that container uid 0 maps to; the name decides only if that is unknown.
+    while IFS=$'\t' read -r c h; do
+        [[ -n "$c" ]] || continue
+        uid=""
+        [[ -n "$root_uid" && "$h" != '?' ]] && uid="$(host_uid_of "$h")"
+        if [[ -n "$uid" ]]; then
+            is_root=false
+            [[ "$uid" == "$root_uid" ]] && is_root=true
+            if [[ "$is_root" == true && "$c" != root && "$c" != 0 ]]; then
+                c+="(uid 0)"
+            elif [[ "$is_root" == false && "$c" == root ]]; then
+                c+="(not uid 0)"
+            fi
+        else
+            is_root=false
+            [[ "$c" == root || "$c" == 0 ]] && is_root=true
+        fi
+        display+="${display:+, }$c->$h"
+        if [[ "$is_root" == true ]]; then
+            has_root=true
+            # Does container root map straight onto the invoking host account?
+            [[ "$h" == "$HOST_USER" || "$h" == "$HOST_UID" ]] && is_self=true
+        else
+            has_other=true
+        fi
+    done <<<"$pairs"
+
+    [[ -n "$root_uid" || -z "$display" ]] \
+        || detail "(uid map of the container not readable: root is judged by user name)"
+
+    if [[ -z "$display" ]]; then
+        detail "(no processes reported)"
+        unknown_containers+=("$cname (unit: $unit, no processes reported)")
+    elif ! cut -f2 <<<"$pairs" | grep -qvxF '?'; then
+        # Rootless without a delegated cgroup: podman takes every process it
+        # can see for the container's, and finds none of them on the host.
+        detail "No process could be matched to a host user, so the list above is probably not"
+        detail "this container's. Check that your user has a systemd session (loginctl)."
+        unknown_containers+=("$cname (unit: $unit, podman top matched no process to a host user)")
+    elif [[ "$has_root" == true ]]; then
+        if [[ "$is_self" == true ]]; then
+            detail ""
+            detail "  NOTE: container root is your own host account (${HOST_USER:-$HOST_UID});"
+            detail "  a breakout would have your user's full privileges."
+        fi
+
+        if [[ -n "$recent" ]]; then
+            detail ""
+            detail "  NOTE: container may have only just started${recent}; root may be startup work that runs"
+            detail "  before a privilege drop. Re-run later to confirm."
+        fi
+
+        if [[ "$image_ref" == Rootfs=* ]]; then
+            PROBE_MECHANISM="not probed (no image)"
+        else
+            probe_mechanism "${image_id:-$image}" "$cid"
+        fi
+        local entry="$cname (unit: $unit, image: ${image:-$image_ref}, live: $display, mechanism: $PROBE_MECHANISM$stale$recent)"
+        [[ "$is_self" == true ]] && entry+=" [root = host user]"
+
+        if [[ "$has_other" == false ]]; then
+            detail "Verdict: RUNNING ONLY AS ROOT ($display)"
+            root_only_containers+=("$entry")
+        else
+            detail "Verdict: RUNNING AS ROOT + OTHER USERS ($display)"
+            root_mixed_containers+=("$entry")
+        fi
+    else
+        detail "Verdict: running as non-root ($display)"
+        nonroot_containers+=("$cname (unit: $unit, live: $display$stale)")
+    fi
+    scratch_remove
+    detail ""
+}
+
+print_bucket() {
+    local title="$1"
+    shift
+    status "$title ($#):"
+    if [[ $# -eq 0 ]]; then
+        status "  (none)"
+    else
+        local c
+        for c in "$@"; do status "  - $c"; done
+    fi
+    status ""
+}
+
+# ---------------------------------------------------------------------------
+# Parse arguments
+# ---------------------------------------------------------------------------
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -q|--quiet)       QUIET=true ;;
+        -l|--log-to-file) LOG_TO_FILE=true ;;
+        -p|--pull)        AUTO_PULL=true ;;
+        -a|--all)         ALL_CONTAINERS=true ;;
+        --fail-on-root)   FAIL_ON_ROOT=only ;;
+        --fail-on-root=any) FAIL_ON_ROOT=any ;;
+        -V|--version)     echo "inspect-container-users $VERSION"; exit 0 ;;
+        -h|--help)        usage 0 ;;
+        --log-dir)
+            [[ $# -ge 2 && -n "$2" ]] || { echo "Error: --log-dir needs a directory" >&2; usage 2; }
+            LOG_DIR_OPT="$2"; LOG_TO_FILE=true; shift ;;
+        -c|--container)
+            [[ $# -ge 2 && -n "$2" && "$2" != -* ]] || { echo "Error: $1 needs a container name" >&2; usage 2; }
+            WANTED+=("$2"); IS_WANTED["$2"]=1; shift ;;
+        --container=*)
+            [[ -n "${1#--container=}" ]] || { echo "Error: --container needs a container name" >&2; usage 2; }
+            WANTED+=("${1#--container=}"); IS_WANTED["${1#--container=}"]=1 ;;
+        --log-dir=*)
+            LOG_DIR_OPT="${1#--log-dir=}"
+            [[ -n "$LOG_DIR_OPT" ]] || { echo "Error: --log-dir needs a directory" >&2; usage 2; }
+            LOG_TO_FILE=true ;;
+        --)
+            shift; POS_ARGS+=("$@"); break ;;
+        -[!-]?*)
+            # Bundled short options: -ql -> -q -l
+            bundle="${1#-}"
+            shift
+            expanded=()
+            while [[ -n "$bundle" ]]; do
+                expanded+=("-${bundle:0:1}")
+                bundle="${bundle:1}"
+            done
+            set -- "${expanded[@]}" "$@"
+            continue ;;
+        -*)
+            echo "Error: unknown option: $1" >&2
+            usage 2 ;;
+        *)
+            POS_ARGS+=("$1") ;;
+    esac
+    shift
+done
+
+# ---------------------------------------------------------------------------
+# Preconditions
+# ---------------------------------------------------------------------------
+command -v podman >/dev/null 2>&1 || die "podman not found in PATH"
+command -v timeout >/dev/null 2>&1 || die "timeout (coreutils) not found in PATH"
+for tool in awk find sort tar head cut stat truncate mktemp date id; do
+    command -v "$tool" >/dev/null 2>&1 || die "$tool not found in PATH"
+done
+
+# An invalid value would make `timeout` reject every podman call (and 0
+# would silently disable the timeout), so fail fast instead.
+[[ "$PODMAN_TIMEOUT" =~ ^[1-9][0-9]*$ ]] \
+    || die "ICU_PODMAN_TIMEOUT must be a positive whole number of seconds (got '$PODMAN_TIMEOUT')"
+[[ "$PULL_TIMEOUT" =~ ^[1-9][0-9]*$ ]] \
+    || die "ICU_PULL_TIMEOUT must be a positive whole number of seconds (got '$PULL_TIMEOUT')"
+
+# HOME can be unset under systemd services, cron or `env -i`; podman needs
+# it too, so recover it from the passwd database.
+if [[ -z "${HOME:-}" ]]; then
+    HOME="$(getent passwd "$HOST_UID" 2>/dev/null | cut -d: -f6)"
+    [[ -n "$HOME" ]] && export HOME
+fi
+
+# Usage: require_home what-needs-it
+require_home() {
+    [[ -n "${HOME:-}" ]] || die "HOME is not set and uid $HOST_UID has no home directory; set HOME ($1)"
+}
+
+RUN_TMP="$(mktemp -d "${TMPDIR:-/tmp}/inspect-container-users.XXXXXX")" || die "cannot create temp dir"
+LOG_FAIL_FLAG="$RUN_TMP/log.failed"
+OUT_FAIL_FLAG="$RUN_TMP/out.failed"
+OWNER_ID="$(proc_identity "$$")" || OWNER_ID="$$:unknown"
+printf '%s\n' "$OWNER_ID" > "$RUN_TMP/owner" 2>/dev/null    # for sweep_work_dirs
+PODMAN_READY=true
+trap cleanup EXIT
+trap 'on_signal INT 130' INT
+trap 'on_signal TERM 143' TERM
+trap 'on_signal HUP 129' HUP
+trap 'on_signal PIPE 141' PIPE   # e.g. `| head`: still clean up scratch containers
+
+# ---------------------------------------------------------------------------
+# Logging setup
+# ---------------------------------------------------------------------------
+if [[ "$LOG_TO_FILE" == true ]]; then
+    log_dir="$LOG_DIR_OPT"
+    [[ -z "$log_dir" ]] && log_dir="${ICU_LOG_DIR:-}"
+    if [[ -z "$log_dir" && -n "${LOG_DIR:-}" ]]; then
+        warn "LOG_DIR is deprecated (too generic); use ICU_LOG_DIR or --log-dir"
+        log_dir="$LOG_DIR"
+    fi
+    if [[ -z "$log_dir" ]]; then
+        require_home "default log directory; or use --log-dir"
+        log_dir="$HOME/.local/share/inspect-container-users"
+    fi
+    ( umask 077 && mkdir -p -- "$log_dir" ) || die "cannot create log directory: $log_dir"
+    # UTC, so names sort correctly across DST/timezone changes; mktemp adds a
+    # unique suffix and creates the file exclusively (0600), so a second run
+    # in the same second never truncates an earlier log.
+    LOGFILE="$(mktemp --suffix=.log "$log_dir/inspect-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXX")" \
+        || die "cannot create log file in: $log_dir"
+    log_header
+fi
+
+# ---------------------------------------------------------------------------
+# Discover units
+# ---------------------------------------------------------------------------
+if [[ ${#POS_ARGS[@]} -gt 0 ]]; then
+    for d in "${POS_ARGS[@]}"; do
+        [[ -d "$d" ]] || die "directory not found: $d"
+        SEARCH_DIRS+=("recursive:$d")
+    done
+elif [[ -n "${QUADLET_UNIT_DIRS:-}" ]]; then
+    # Quadlet reads only these directories when the variable is set.
+    IFS=':' read -r -a unit_dirs <<<"$QUADLET_UNIT_DIRS"
+    for d in "${unit_dirs[@]}"; do
+        [[ "$d" == /* ]] || die "QUADLET_UNIT_DIRS must list absolute paths (got '$d')"
+        SEARCH_DIRS+=("recursive:$d")
+    done
+elif [[ "$HOST_UID" -eq 0 ]]; then
+    SEARCH_DIRS=(
+        "recursive:/run/containers/systemd"
+        "recursive:/etc/containers/systemd"
+        "recursive:/usr/share/containers/systemd"
+    )
+    PRUNE_DIRS=(/etc/containers/systemd/users /usr/share/containers/systemd/users)   # rootless units, not ours
+else
+    [[ -n "${XDG_CONFIG_HOME:-}" ]] || require_home "rootless Quadlet search path ~/.config/containers/systemd"
+    SEARCH_DIRS=(
+        "recursive:${XDG_RUNTIME_DIR:-/run/user/$HOST_UID}/containers/systemd"
+        "recursive:${XDG_CONFIG_HOME:-${HOME:-}/.config}/containers/systemd"
+        "recursive:/etc/containers/systemd/users/$HOST_UID"
+        "users:/etc/containers/systemd/users"
+        "recursive:/usr/share/containers/systemd/users/$HOST_UID"
+        "users:/usr/share/containers/systemd/users"
+    )
+fi
+
+for entry in "${SEARCH_DIRS[@]}"; do
+    add_units_from "${entry%%:*}" "${entry#*:}"
+done
+
+container_units=()
+for name in "${UNIT_ORDER[@]}"; do
+    [[ "$name" == *.container || "$name" == *.kube ]] && container_units+=("$name")
+done
+
+searched="$(for e in "${SEARCH_DIRS[@]}"; do [[ -d "${e#*:}" ]] && printf '%s ' "${e#*:}"; done)"
+searched="${searched% }"
+if [[ ${#container_units[@]} -eq 0 && ${#WANTED[@]} -eq 0 && "$ALL_CONTAINERS" == false ]]; then
+    die "no .container or .kube files found (searched: ${searched:-no existing directories})"
+fi
+
+if [[ ${#WANTED[@]} -gt 0 ]]; then
+    status "Checking only: ${WANTED[*]}"
+fi
+status "Found ${#container_units[@]} unit file(s) in: ${searched:-(no existing directories)}"
+[[ -n "$LOGFILE" ]] && status "Logging detail to: $LOGFILE"
+status ""
+
+sweep_work_dirs
+sweep_scratch stale
+load_containers || die "$LOAD_ERR"
+
+# ---------------------------------------------------------------------------
+# Main loop
+# ---------------------------------------------------------------------------
+total=${#container_units[@]}
+progress_eligible=false
+[[ "$QUIET" == true && -t 2 ]] && progress_eligible=true
+
+# Audit one unit. In pass 1, returns 1 without reporting anything if its
+# container is not running, so the unit is looked at again in pass 2.
+# Usage: audit_unit pass unit-file-name
+audit_unit() {
+    local pass="$1" unit="$2" unit_base="${2%.*}"
+    local image_ref="" cname_cfg="" quadlet_user="" quadlet_userns="" rootfs="" yaml=""
+    local service="" image="" label idx d kind=container expected=""
+    local running=true
+    local -a unreadable=() dropins=() idxs=() keep=()
+
+    # An unreadable unit or drop-in would yield wrong values (e.g. the
+    # default container name instead of ContainerName=), so don't guess.
+    mapfile -t unreadable < <(unit_unreadable "$unit")
+    if [[ ${#unreadable[@]} -gt 0 ]]; then
+        warn "cannot read ${unreadable[*]}; skipping $unit"
+        # With -c, the container is checked by name instead.
+        [[ ${#WANTED[@]} -eq 0 ]] || return 0
+        unknown_containers+=("$unit_base (unit file or drop-in unreadable: ${unreadable[*]})")
+        return 0
+    fi
+
+    if [[ "$unit" == *.kube ]]; then
+        kind=kube
+        if ! { service="$(unit_value "$unit" Kube ServiceName)" \
+                && yaml="$(unit_value "$unit" Kube Yaml)"; }; then
+            warn "reading $unit failed (changed during the audit?)"
+            unknown_containers+=("$unit_base (reading the unit file failed -- re-run)")
+            return 0
+        fi
+    elif ! { image_ref="$(unit_value "$unit" Container Image)" \
+            && rootfs="$(unit_value "$unit" Container Rootfs)" \
+            && cname_cfg="$(unit_value "$unit" Container ContainerName)" \
+            && service="$(unit_value "$unit" Container ServiceName)" \
+            && quadlet_user="$(unit_value "$unit" Container User)" \
+            && quadlet_userns="$(unit_value "$unit" Container UserNS)"; }; then
+        warn "reading $unit failed (changed during the audit?)"
+        unknown_containers+=("$unit_base (reading the unit file failed -- re-run)")
+        return 0
+    fi
+    service="${service:-$unit_base}"
+    mapfile -t dropins < <(unit_dropins "$unit")
+
+    if [[ "$kind" == container && -z "$image_ref" ]]; then
+        if [[ -z "$rootfs" ]]; then
+            [[ ${#WANTED[@]} -eq 0 ]] || return 0
+            warn "no Image= or Rootfs= in [Container] of $unit, skipping"
+            unknown_containers+=("$unit_base (no Image= in unit)")
+            return 0
+        fi
+        image_ref="Rootfs=$rootfs"
+    fi
+    mapfile -t idxs < <(find_containers "$service" "$cname_cfg" "$kind")
+    for idx in "${idxs[@]}"; do HAS_UNIT["${PS_NAME[$idx]}"]=1; done
+    if [[ ${#WANTED[@]} -gt 0 ]]; then
+        for idx in "${idxs[@]}"; do
+            [[ -n "${IS_WANTED[${PS_NAME[$idx]}]+x}" ]] && keep+=("$idx")
+        done
+        if [[ ${#keep[@]} -eq 0 ]]; then
+            # Not asked for, unless this is the unit of a named container that
+            # does not exist right now (stopped, or being recreated).
+            expected="systemd-$service"
+            [[ -n "$cname_cfg" ]] && expected="${cname_cfg//%N/$service}"
+            [[ ${#idxs[@]} -eq 0 && "$kind" == container && -n "${IS_WANTED[$expected]+x}" ]] || return 0
+        fi
+        idxs=("${keep[@]}")
+    fi
+    [[ ${#idxs[@]} -gt 0 ]] || running=false
+    for idx in "${idxs[@]}"; do
+        [[ "${PS_STATE[$idx]}" == running ]] || running=false
+    done
+    [[ "$running" == true || "$pass" -eq 2 ]] || return 1
+
+    if [[ "$kind" == container && "$image_ref" != Rootfs=* ]]; then
+        image="$(resolve_image "$image_ref")" || image=""
+    fi
+
+    detail "==================================================================="
+    detail "Unit:          $unit (${UNIT_PATH[$unit]})"
+    for d in "${dropins[@]}"; do detail "Drop-in:       $d"; done
+    if [[ "$kind" == kube ]]; then
+        detail "Yaml=:         $yaml"
+    elif [[ "$image_ref" == Rootfs=* ]]; then
+        detail "Rootfs=:       $rootfs"
+    else
+        detail "Image=:        $image_ref"
+    fi
+    [[ -n "$image" && "$image" != "$image_ref" ]] && detail "Resolves to:   $image"
+    [[ -n "$quadlet_user" ]] && detail "Quadlet User=: $quadlet_user"
+    [[ -n "$quadlet_userns" ]] && detail "Quadlet UserNS=: $quadlet_userns"
+
+    if [[ ${#idxs[@]} -eq 0 ]]; then
+        [[ -n "$expected" ]] && ANSWERED["$expected"]=1
+        if [[ -n "$cname_cfg" ]]; then
+            label="$cname_cfg"
+        elif [[ "$kind" == kube ]]; then
+            label="$service"
+        else
+            label="systemd-$service"
+        fi
+        if [[ "$LABELS_UNKNOWN" == true ]]; then
+            detail "No container found, but some containers' unit labels could not be read."
+            detail ""
+            unknown_containers+=("$label (unit: $unit, container labels could not be read -- re-run)")
+            return 0
+        fi
+        detail "-------------------------------------------------------------------"
+        if [[ "$kind" == kube ]]; then
+            detail "Container state: no containers"
+            detail ""
+            stopped_containers+=("$label (unit: $unit) (no containers)")
+        else
+            handle_not_running "$label (unit: $unit)" "$image" "$image_ref" "no container"
+        fi
+        return 0
+    fi
+
+    for idx in "${idxs[@]}"; do
+        ANSWERED["${PS_NAME[$idx]}"]=1
+        # The images of a .kube unit are named in its YAML: ask the container.
+        if [[ "$kind" == kube ]]; then
+            image="${PS_IMAGE_NAME[$idx]}"
+            image_ref="$image"
+        fi
+        if [[ "${PS_STATE[$idx]}" == running ]]; then
+            inspect_running "$idx" "$unit" "$image" "$image_ref"
+        else
+            detail "-------------------------------------------------------------------"
+            detail "Container:     ${PS_NAME[$idx]}"
+            handle_not_running "${PS_NAME[$idx]} (unit: $unit)" "$image" "$image_ref" \
+                "state: ${PS_STATE[$idx]:-unknown}"
+        fi
+    done
+    return 0
+}
+
+# Audit a container named with -c that no readable unit claimed: started by hand
+# or by compose, or its unit file is elsewhere.
+# Usage: audit_named container-name
+audit_named() {
+    local name="$1" i idx="" unit image
+    for i in "${!PS_NAME[@]}"; do
+        [[ "${PS_NAME[$i]}" == "$name" ]] && idx="$i"
+    done
+    if [[ -z "$idx" ]]; then
+        unknown_containers+=("$name (no container of this name, and no unit that would start one)")
+        return
+    fi
+    if [[ "${PS_HELPER[$idx]}" == true ]]; then
+        unknown_containers+=("$name (a pod's infra or service container: nothing of yours runs in it)")
+        return
+    fi
+    unit="${PS_UNIT[$idx]:-none}"
+    image="${PS_IMAGE_NAME[$idx]}"
+    detail "==================================================================="
+    detail "Unit:          $unit (no readable unit file found for this container)"
+    detail "Image:         ${image:-(none)}"
+    if [[ "${PS_STATE[$idx]}" == running ]]; then
+        inspect_running "$idx" "$unit" "$image" "$image"
+    else
+        detail "-------------------------------------------------------------------"
+        detail "Container:     $name"
+        handle_not_running "$name (unit: $unit)" "$image" "$image" "state: ${PS_STATE[$idx]:-unknown}"
+    fi
+}
+
+# Print the containers that belong to no unit found, one per line. Containers
+# that were never started have no user to report (and may be scratch containers).
+# Usage: containers_without_unit [running]
+containers_without_unit() {
+    local i
+    for i in "${!PS_NAME[@]}"; do
+        [[ "${PS_HELPER[$i]}" != true && "${PS_STATE[$i]}" != created ]] || continue
+        [[ "${1:-}" != running || "${PS_STATE[$i]}" == running ]] || continue
+        [[ -n "${HAS_UNIT[${PS_NAME[$i]}]+x}" ]] || printf '%s\n' "${PS_NAME[$i]}"
+    done | sort
+}
+
+# Pass 1 audits units whose containers are running. The others may merely have
+# been restarting when the snapshot was taken (Quadlet removes and recreates
+# the container), so they are checked against a fresh snapshot in pass 2.
+deferred=()
+audited=0
+for unit in "${container_units[@]}"; do
+    if audit_unit 1 "$unit"; then
+        audited=$((audited + 1))
+        [[ "$progress_eligible" == true ]] && progress_bar "$audited" "$total" "${unit%.*}"
+    else
+        deferred+=("$unit")
+    fi
+done
+if [[ ${#deferred[@]} -gt 0 ]]; then
+    snapshot_ok=true
+    if ! load_containers; then
+        # Keep what pass 1 found: it can be many minutes of work.
+        snapshot_ok=false
+        warn "$LOAD_ERR"
+    fi
+    for unit in "${deferred[@]}"; do
+        audited=$((audited + 1))
+        [[ "$progress_eligible" == true ]] && progress_bar "$audited" "$total" "${unit%.*}"
+        if [[ "$snapshot_ok" == true ]]; then
+            audit_unit 2 "$unit"
+        else
+            log_write "Unit $unit: not running at first; the second container list failed"
+            unknown_containers+=("${unit%.*} (not running at first, and listing containers again failed -- re-run)")
+        fi
+    done
+fi
+
+# -c names no unit answered for. One that is not in the container list may have
+# been recreated since the list was read, so look once more before giving up.
+unanswered=()
+stale=false
+for name in "${WANTED[@]}"; do
+    [[ -n "${ANSWERED[$name]+x}" ]] && continue
+    ANSWERED["$name"]=1    # also drops a name given twice
+    unanswered+=("$name")
+    known=false
+    for i in "${!PS_NAME[@]}"; do [[ "${PS_NAME[$i]}" == "$name" ]] && known=true; done
+    [[ "$known" == true ]] || stale=true
+done
+if [[ "$stale" == true ]]; then
+    load_containers || warn "$LOAD_ERR"
+fi
+if [[ ${#WANTED[@]} -eq 0 && "$ALL_CONTAINERS" == true ]]; then
+    mapfile -t unanswered < <(containers_without_unit)
+fi
+for name in "${unanswered[@]}"; do audit_named "$name"; done
+
+clear_progress
+
+# ---------------------------------------------------------------------------
+# Summary (always printed to stdout)
+# ---------------------------------------------------------------------------
+status "==================================================================="
+status "SUMMARY"
+status "==================================================================="
+status ""
+print_bucket "Running ONLY as root" "${root_only_containers[@]}"
+print_bucket "Running as root + other users" "${root_mixed_containers[@]}"
+print_bucket "Running as non-root" "${nonroot_containers[@]}"
+print_bucket "Not running / stopped" "${stopped_containers[@]}"
+print_bucket "Unknown / check failed" "${unknown_containers[@]}"
+# Directories given by hand limit the audit on purpose; otherwise a container
+# that was not looked at must not go unmentioned.
+if [[ ${#WANTED[@]} -eq 0 && ${#POS_ARGS[@]} -eq 0 && "$ALL_CONTAINERS" == false ]]; then
+    mapfile -t without_unit < <(containers_without_unit running)
+    if [[ ${#without_unit[@]} -gt 0 ]]; then
+        status "Not checked, because no unit above starts them (use -a or -c NAME to check them):"
+        for name in "${without_unit[@]}"; do status "  - $name"; done
+        status ""
+    fi
+fi
+RUN_COMPLETE=true
+if log_incomplete; then
+    status "Detail log: $LOGFILE (INCOMPLETE -- a write failed, see warnings)"
+elif [[ -n "$LOGFILE" ]]; then
+    status "Detail log: $LOGFILE"
+fi
+status "Done."
+if log_incomplete || output_incomplete; then
+    exit "$EXIT_OUTPUT_INCOMPLETE"
+fi
+# A container found running as root is a definite answer; "unknown" is not.
+if [[ -n "$FAIL_ON_ROOT" && ${#root_only_containers[@]} -gt 0 ]] \
+        || [[ "$FAIL_ON_ROOT" == any && ${#root_mixed_containers[@]} -gt 0 ]]; then
+    exit "$EXIT_ROOT"
+fi
+if [[ ${#unknown_containers[@]} -gt 0 ]]; then
+    exit "$EXIT_UNKNOWN"
+fi

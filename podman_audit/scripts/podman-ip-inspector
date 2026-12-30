@@ -1,0 +1,759 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+readonly VERSION="1.5.0"
+
+# ---------- Usage ----------
+usage() {
+    cat <<EOF
+Usage: ${0##*/} [OPTIONS]
+
+List podman networks, subnets, containers, and IP addresses.
+
+Options:
+  -h, --help              Show this help message
+  -V, --version           Show the version
+  -n, --network NAME      Show only the specified network
+  -c, --container NAME    Show only the specified container (repeat for several)
+  -m, --map               Show an ASCII tree of networks and containers
+  -u, --usage             Show IPv4 usage summary (used/assignable) per network
+  -d, --driver            Show network driver column (bridge, macvlan, ipvlan)
+  -g, --gateway           Show gateway column
+      --dns               Show DNS-enabled flag column
+      --internal          Show internal-only flag column
+      --mac               Show container MAC address alongside its IP
+  -a, --all-extra         Enable driver, gateway, dns, internal, and mac columns
+      --color             Force color output (auto-detected by default)
+      --no-color          Disable color output
+
+If both -n and -c are given, show only that container on that specific network.
+If no options are given, show a detailed table.
+Extra columns (driver/gateway/dns/internal/mac) are off by default; opt in with
+their flags individually, or use -a/--all-extra for all of them at once.
+
+Colors are used when stdout is a terminal, unless NO_COLOR is set or TERM=dumb.
+Only running containers attached to a podman network are listed; stopped
+containers and those using pasta/slirp4netns/host networking are not. A pod is
+listed once, under its infra container, which holds the address of all members.
+
+Environment:
+  PODMAN_IP_INSPECTOR_TIMEOUT  Seconds allowed per podman call (default 30)
+
+Exit status:
+  0  success
+  1  error (podman query failed or timed out, bad option, missing dependency)
+  2  a -n/-c filter matched nothing (with several -c: any one of them; the
+     others are still shown)
+  3  incomplete: a running container was missing from podman's network data
+     (usually mid-restart; named on stderr) - re-run
+
+Examples:
+  ${0##*/}                      # Full table
+  ${0##*/} -c plex              # Find which network(s) plex is on
+  ${0##*/} -m -u                # Tree + usage summary
+  ${0##*/} -a                   # Table with all extra columns
+EOF
+    exit "${1:-0}"
+}
+
+# Fetch the value for an option that requires one, or fail cleanly.
+# Usage: require_arg "$opt" "${2-}"
+require_arg() {
+    if [[ -z "${2-}" || "$2" == -* ]]; then
+        echo "ERROR: $1 requires a value" >&2
+        exit 1
+    fi
+}
+
+# ---------- Parse arguments ----------
+network_filter=""
+container_filters=()
+tree_mode=false
+usage_mode=false
+color_mode="auto"
+show_driver=false
+show_gateway=false
+show_dns=false
+show_internal=false
+show_mac=false
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        -h|--help) usage ;;
+        -V|--version) echo "podman-ip-inspector $VERSION"; exit 0 ;;
+        -n|--network) require_arg "$1" "${2-}"; network_filter="$2"; shift 2 ;;
+        -c|--container) require_arg "$1" "${2-}"; container_filters+=("$2"); shift 2 ;;
+        -m|--map) tree_mode=true; shift ;;
+        -u|--usage) usage_mode=true; shift ;;
+        -d|--driver) show_driver=true; shift ;;
+        -g|--gateway) show_gateway=true; shift ;;
+        --dns) show_dns=true; shift ;;
+        --internal) show_internal=true; shift ;;
+        --mac) show_mac=true; shift ;;
+        -a|--all-extra)
+            show_driver=true
+            show_gateway=true
+            show_dns=true
+            show_internal=true
+            show_mac=true
+            shift
+            ;;
+        --color) color_mode="always"; shift ;;
+        --no-color) color_mode="never"; shift ;;
+        *) echo "Unknown option: $1" >&2; usage 1 >&2 ;;
+    esac
+done
+
+# ---------- Dependency checks ----------
+if ! command -v podman &>/dev/null; then
+    echo "ERROR: podman is not installed or not in PATH" >&2
+    exit 1
+fi
+if ! command -v jq &>/dev/null; then
+    echo "ERROR: jq is not installed or not in PATH" >&2
+    exit 1
+fi
+if ! command -v timeout &>/dev/null; then
+    echo "ERROR: timeout (coreutils) is not installed or not in PATH" >&2
+    exit 1
+fi
+if [[ "$tree_mode" == false ]] && ! command -v column &>/dev/null; then
+    echo "ERROR: column is not installed (Debian/Ubuntu: bsdextrautils, Fedora: util-linux)" >&2
+    exit 1
+fi
+
+# An invalid value would make `timeout` reject every call, and 0 disables it.
+readonly PODMAN_TIMEOUT="${PODMAN_IP_INSPECTOR_TIMEOUT:-30}"
+if ! [[ "$PODMAN_TIMEOUT" =~ ^[1-9][0-9]*$ ]]; then
+    echo "ERROR: PODMAN_IP_INSPECTOR_TIMEOUT must be a positive whole number of seconds (got '$PODMAN_TIMEOUT')" >&2
+    exit 1
+fi
+
+# Run podman with a time limit, so a wedged storage or container lock cannot
+# hang the script. --foreground keeps Ctrl-C working.
+pm() {
+    timeout --foreground --kill-after=5 "$PODMAN_TIMEOUT" podman "$@" </dev/null
+}
+
+# ---------- Determine if colors should be used ----------
+use_color=false
+if [[ "$color_mode" == "always" ]]; then
+    use_color=true
+elif [[ "$color_mode" == "auto" && -t 1 && -z "${NO_COLOR:-}" && "${TERM:-}" != "dumb" ]]; then
+    use_color=true
+fi
+
+# Check for perl (needed for colorization) – if missing, disable colors
+if [[ "$use_color" == true && ! -x "$(command -v perl)" ]]; then
+    echo "WARNING: perl not found, disabling colors." >&2
+    use_color=false
+fi
+
+# ---------- Colorize function (using heredoc to avoid quoting issues) ----------
+colorize_output() {
+    if [[ "$use_color" == false ]]; then
+        cat
+        return
+    fi
+    # Use a heredoc to pass the Perl code without shell interpretation
+    perl -pe "$(cat <<'EOPERL'
+        my $yellow = "\e[33m";
+        my $green  = "\e[32m";
+        my $magenta= "\e[35m";
+        my $cyan   = "\e[36m";
+        my $reset  = "\e[0m";
+
+        # IPv4
+        s/\b(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})\b/$magenta$1$reset/g;
+
+        # IPv6 (basic pattern)
+        # (skip MAC addresses, which share the hex:hex shape)
+        s{\b([0-9a-fA-F:]+:[0-9a-fA-F:]*[0-9a-fA-F]+)\b}{
+            my $m = $1;
+            $m =~ /^(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$/ ? $m : "$cyan$m$reset"
+        }ge;
+
+        # Tree mode: network name (line starting with "📡 ")
+        s/^📡  \K([^ (\[]+)/$yellow$1$reset/;
+
+        # Tree mode: container name (lines with ├── or └──)
+        s/^(   (?:├──|└──) )([^ (]+)/$1$green$2$reset/;
+
+        # Table mode: color the first field (network name)
+        # Skip header, separator, and tree lines
+        if (!/^(NETWORK|---|\s|📡)/) {
+            s/^(\S+)/$yellow$1$reset/;
+        }
+EOPERL
+)"
+}
+
+# ---------- Container filter ----------
+# As text for messages ("a, b"), and as a JSON array for jq (empty: no filter).
+container_filter_text=""
+for name in ${container_filters[@]+"${container_filters[@]}"}; do
+    container_filter_text+="${container_filter_text:+, }$name"
+done
+containers_json=$(jq -cn '$ARGS.positional | unique' --args ${container_filters[@]+"${container_filters[@]}"}) || {
+    echo "ERROR: jq failed (jq 1.6 or newer is required)" >&2
+    exit 1
+}
+readonly container_filter_text containers_json
+
+# ---------- Exit codes ----------
+readonly EXIT_ERROR=1     # podman/query failure, bad usage, missing dependency
+readonly EXIT_NO_MATCH=2  # a -n / -c filter matched nothing
+readonly EXIT_INCOMPLETE=3  # a running container was missing from the snapshot
+
+# Print an error to stderr and exit with EXIT_ERROR.
+die() {
+    echo "ERROR: $1" >&2
+    exit "$EXIT_ERROR"
+}
+
+# Print a "nothing matched" diagnostic to stderr and exit with EXIT_NO_MATCH.
+# Usage: no_match "message"
+no_match() {
+    echo "$1" >&2
+    echo "Filter(s) applied: network='$network_filter', container='$container_filter_text'" >&2
+    exit "$EXIT_NO_MATCH"
+}
+
+# ---------- Shared jq helpers ----------
+# In `podman network inspect`, .containers[].interfaces only holds the
+# interface(s) for *that* network, but the key is whatever name the container
+# gave it (eth0 on its first network, eth1 on its second, ...), so read all of
+# them rather than assuming eth0.
+# shellcheck disable=SC2016  # jq program, not shell expansions
+JQ_HELPERS='
+  # True for a container name selected by -c ($cont: array, empty = all).
+  def wanted($cont): $cont == [] or (. as $name | any($cont[]; . == $name));
+
+  def container_ipnets($c):
+    [$c.interfaces // {} | .[] | .subnets[]?.ipnet? // empty];
+
+  def container_ips($c):
+    container_ipnets($c) | map(split("/")[0]) | unique | join(", ");
+
+  def container_macs($c):
+    [$c.interfaces // {} | .[] | .mac_address? // empty] | unique | join(", ");
+
+  def is_ipv4: (. // "") | test("^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+(/|$)");
+
+  # Subnet CIDR strings, skipping malformed entries with no .subnet.
+  def subnet_list: [.subnets // [] | .[] | .subnet // empty];
+
+  # Printable forms; "-" when podman manages no subnet (e.g. macvlan with
+  # DHCP), because `column` may merge empty cells and shift the row.
+  def subnets_text: subnet_list | if length == 0 then "-" else join(", ") end;
+  def gateways_text: [.subnets // [] | .[] | .gateway // "-"]
+    | if length == 0 then "-" else join(", ") end;
+'
+
+# ---------- Get networks & inspect data ----------
+# The listing takes three podman calls (`network ls`, `network inspect`, `ps`),
+# so a network or container that changes in between (quadlet/compose restart,
+# `podman network rm`) gives an error or an inconsistent picture. Retry the set
+# a few times; podman's own error is shown only if the final attempt fails.
+# Sets globals: networks (array), inspect_json (JSON array string), and
+# missing_containers ("NAME on NETWORK" lines podman reports as running but
+# that are absent from the network data).
+readonly SNAPSHOT_ATTEMPTS=3
+
+# Podman call within load_snapshot: hides stderr except on the last attempt.
+# (Not `2>/dev/stderr`: reopening that path truncates a log file and fails
+# when stderr is a socket, as under systemd.)
+snapshot_pm() {
+    if (( attempt == SNAPSHOT_ATTEMPTS )); then
+        pm "$@"
+    else
+        pm "$@" 2>/dev/null
+    fi
+}
+
+# Reject anything the report could misread. Podman < 5 has no "containers" key
+# at all, which would otherwise look like "nothing attached" everywhere.
+check_schema() {
+    printf '%s\n' "$inspect_json" | jq -es --argjson n "${#networks[@]}" '
+        length == 1 and (.[0] | type == "array" and length == $n and all(.[];
+            type == "object" and (.name | type == "string")
+            and (.subnets // [] | type == "array")
+            and all(.subnets // [] | .[]; type == "object" and (.subnet // "" | type == "string"))
+            and (.containers // {} | type == "object")))' \
+        >/dev/null 2>&1 \
+        || die "'podman network inspect' returned unexpected output (expected a JSON array of ${#networks[@]} networks)"
+    printf '%s\n' "$inspect_json" | jq -e 'all(.[]; has("containers"))' >/dev/null \
+        || die "this podman does not report containers in 'podman network inspect'; podman 5.0 or newer is required"
+}
+
+# Print "NAME on NETWORK" for running containers (from `podman ps`, $1) that
+# are missing from the network data, within the -n/-c filters.
+find_missing_containers() {
+    { printf '%s\n' "$1" | jq -Rs .; printf '%s\n' "$inspect_json"; } | jq -rs \
+        --arg net "$network_filter" --argjson cont "$containers_json" "$JQ_HELPERS"'
+        .[1] as $nets |
+        .[0] | split("\n")[] | select(. != "") | split("|") |
+        .[0] as $id | .[1] as $name | (.[2] // "") as $on |
+        select($name | wanted($cont)) |
+        $on | split(",")[] | select(. != "" and ($net == "" or . == $net)) |
+        . as $n |
+        select(any($nets[]; .name == $n and (.containers // {} | has($id))) | not) |
+        "\($name) on \($n)"'
+}
+
+load_snapshot() {
+    local attempt out rc
+    for ((attempt = 1; attempt <= SNAPSHOT_ATTEMPTS; attempt++)); do
+        (( attempt > 1 )) && sleep 0.5
+        # Capture via $() (not `< <(...)`) so a podman failure isn't mistaken
+        # for "no networks".
+        rc=0
+        missing_containers=""
+        out=$(snapshot_pm network ls -q) || rc=$?
+        if (( rc == 0 )); then
+            networks=()
+            [[ -n "$out" ]] && mapfile -t networks <<<"$out"
+            if [[ ${#networks[@]} -eq 0 ]]; then
+                inspect_json='[]'
+                return 0
+            fi
+            inspect_json=$(snapshot_pm network inspect -- "${networks[@]}") || rc=$?
+        fi
+        if (( rc == 0 )); then
+            check_schema
+            out=$(snapshot_pm ps --no-trunc --format '{{.ID}}|{{.Names}}|{{.Networks}}') || rc=$?
+        fi
+        # Timed out: podman is wedged, so retrying only triples the wait.
+        if (( rc == 124 || rc == 137 )); then
+            die "podman did not answer within ${PODMAN_TIMEOUT}s (PODMAN_IP_INSPECTOR_TIMEOUT)"
+        fi
+        (( rc == 0 )) || continue
+        missing_containers=$(find_missing_containers "$out") \
+            || die "could not compare 'podman ps' with the network data"
+        [[ -z "$missing_containers" ]] && return 0
+    done
+    # Consistent answers, but containers are still missing: report what there
+    # is and let the caller flag it.
+    [[ -n "$missing_containers" ]]
+}
+
+missing_containers=""
+if ! load_snapshot; then
+    die "failed to query podman after $SNAPSHOT_ATTEMPTS attempts (see podman error above)"
+fi
+if [[ ${#networks[@]} -eq 0 ]]; then
+    [[ -n "$network_filter" || -n "$container_filter_text" ]] && no_match "No podman networks found."
+    echo "No podman networks found." >&2
+    exit 0
+fi
+if [[ -n "$network_filter" ]] && \
+   ! printf '%s\n' "$inspect_json" | jq -e --arg net "$network_filter" 'any(.[]; .name == $net)' >/dev/null; then
+    no_match "ERROR: network '$network_filter' not found."
+fi
+
+# ---------- Function: build the table header ----------
+build_table_header() {
+    local h="NETWORK NAME"
+    local s="------------"
+    if [[ "$show_driver" == true ]]; then
+        h+=$'\t'"DRIVER";   s+=$'\t'"------"
+    fi
+    if [[ "$show_gateway" == true ]]; then
+        h+=$'\t'"GATEWAY";  s+=$'\t'"-------"
+    fi
+    if [[ "$show_dns" == true ]]; then
+        h+=$'\t'"DNS";      s+=$'\t'"---"
+    fi
+    if [[ "$show_internal" == true ]]; then
+        h+=$'\t'"INTERNAL"; s+=$'\t'"--------"
+    fi
+    h+=$'\t'"SUBNET(S)";        s+=$'\t'"--------"
+    h+=$'\t'"CONTAINERS & IPs"; s+=$'\t'"----------------"
+    printf '%s\n%s\n' "$h" "$s"
+}
+
+# ---------- Function: print the table ----------
+print_table() {
+    {
+        build_table_header
+        echo "$inspect_json" | \
+        jq -r \
+          --arg net "$network_filter" \
+          --argjson cont "$containers_json" \
+          --argjson showDriver "$show_driver" \
+          --argjson showGateway "$show_gateway" \
+          --argjson showDns "$show_dns" \
+          --argjson showInternal "$show_internal" \
+          --argjson showMac "$show_mac" "$JQ_HELPERS"'
+          def yesno($b): if $b then "yes" else "no" end;
+
+          .[] |
+          select($net == "" or .name == $net) |
+          .name as $net_name |
+          (.driver // "unknown") as $driver |
+          (.dns_enabled // false) as $dns |
+          (.internal // false) as $internal |
+          subnets_text as $subs |
+          gateways_text as $gws |
+          if (.containers // {} | length) > 0 then
+            .containers | to_entries[] |
+            .value as $c |
+            select($c.name // "" | wanted($cont)) |
+            ($c.name // .key) as $c_name |
+            (container_ips($c)) as $ips |
+            (container_macs($c)) as $macs |
+            ($c_name + " (" +
+              (if $ips == "" then "No IP" else $ips end) +
+              (if $showMac and $macs != "" then " [" + $macs + "]" else "" end) +
+              ")") as $c_field |
+            ([
+              $net_name,
+              (if $showDriver then $driver else empty end),
+              (if $showGateway then $gws else empty end),
+              (if $showDns then yesno($dns) else empty end),
+              (if $showInternal then yesno($internal) else empty end),
+              $subs,
+              $c_field
+            ] | join("\t"))
+          else
+            select($cont == []) |
+            ([
+              $net_name,
+              (if $showDriver then $driver else empty end),
+              (if $showGateway then $gws else empty end),
+              (if $showDns then yesno($dns) else empty end),
+              (if $showInternal then yesno($internal) else empty end),
+              $subs,
+              "(No containers attached)"
+            ] | join("\t"))
+          end
+        ' | sort
+    } | column -t -s $'\t'
+}
+
+# ---------- Function: print the tree ----------
+print_tree() {
+    echo "$inspect_json" | jq -r \
+      --arg net "$network_filter" \
+      --argjson cont "$containers_json" \
+      --argjson showDriver "$show_driver" \
+      --argjson showGateway "$show_gateway" \
+      --argjson showDns "$show_dns" \
+      --argjson showInternal "$show_internal" \
+      --argjson showMac "$show_mac" "$JQ_HELPERS"'
+      .[] |
+      select($net == "" or .name == $net) |
+      .name as $net_name |
+      (.driver // "unknown") as $driver |
+      (.dns_enabled // false) as $dns |
+      (.internal // false) as $internal |
+      subnets_text as $subs |
+      gateways_text as $gws |
+      ([.containers[]? | select(.name // "" | wanted($cont))] | length) as $match_count |
+      if ($cont != [] and $match_count == 0) then empty else
+        ("📡  \($net_name) (\($subs))"
+          + (if $showDriver then " [\($driver)]" else "" end)
+          + (if $showGateway then " gw:\($gws)" else "" end)
+          + (if $showDns then " dns:\(if $dns then "yes" else "no" end)" else "" end)
+          + (if $showInternal and $internal then " internal" else "" end)
+        ),
+        (if $match_count > 0 then
+          [.containers | to_entries[] | select(.value.name // "" | wanted($cont))] as $entries |
+          $entries | to_entries[] |
+          .key as $idx |
+          .value as $entry |
+          ($entry.value.name // $entry.key) as $c_name |
+          (container_ips($entry.value)) as $ips |
+          (container_macs($entry.value)) as $macs |
+          "   \(if $idx == ($entries | length - 1) then "└──" else "├──" end) \($c_name)\(if $ips != "" then " \($ips)" else " (No IP)" end)\(if $showMac and $macs != "" then " [\($macs)]" else "" end)"
+        else
+          "   (No containers attached)"
+        end),
+        ""
+      end
+    ' | sed '$d'
+}
+
+# ---------- Function: compute IPv4 usage summary ----------
+print_usage_summary() {
+    local lines
+    lines=$(echo "$inspect_json" | jq -r --arg net "$network_filter" --argjson cont "$containers_json" "$JQ_HELPERS"'
+      def pow2($exp):
+        reduce range(0; $exp) as $i (1; . * 2);
+
+      # Dotted-quad -> integer; null if not a valid IPv4 address.
+      def ip2int:
+        (split(".") | map(tonumber? // -1)) as $o |
+        if ($o | length) == 4 and all($o[]; . >= 0 and . <= 255)
+        then $o[0] * 16777216 + $o[1] * 65536 + $o[2] * 256 + $o[3]
+        else null end;
+
+      # {base, size} for an IPv4 CIDR; null if malformed.
+      def cidr_range:
+        split("/") as $p |
+        ($p[0] | ip2int) as $ip |
+        (($p[1] // "") | tonumber? // null) as $prefix |
+        if $ip == null or $prefix == null or $prefix < 0 or $prefix > 32 then null
+        else pow2(32 - $prefix) as $size
+             | {base: (($ip / $size | floor) * $size), size: $size, prefix: $prefix}
+        end;
+
+      .[] |
+      select($net == "" or .name == $net) |
+      .name as $net_name |
+      if ($cont != [] and ([.containers[]? | select(.name // "" | wanted($cont))] | length) == 0) then empty else
+        # Every container IPv4 address on this network, as integers.
+        [.containers[]? as $c | container_ipnets($c)[] | select(is_ipv4)
+          | split("/")[0] | ip2int | select(. != null)] as $addrs |
+        [.subnets // [] | .[] | select(.subnet | is_ipv4)] as $v4s |
+        # Created with --ip-range: podman hands out only these addresses, so the
+        # network is full when they are, however large the subnet is.
+        def lease_range:
+          ((.lease_range.start_ip? // "") | ip2int) as $s |
+          ((.lease_range.end_ip? // "") | ip2int) as $e |
+          if $s == null or $e == null or $e < $s then null else {s: $s, e: $e} end;
+        if ($v4s | length) == 0 then
+          "\($net_name): No IPv4 subnet found"
+        else
+          # One line per IPv4 subnet; only addresses inside that subnet count.
+          $v4s[] |
+          lease_range as $lr |
+          ((.gateway // "") | ip2int) as $gw |
+          .subnet as $cidr |
+          ($cidr | cidr_range) as $r |
+          if $r == null then
+            "\($net_name): \($cidr)   (unparseable subnet)"
+          elif $lr != null then
+            # Podman skips these even when the range includes them.
+            ([$gw, (if $r.prefix < 31 then $r.base, $r.base + $r.size - 1 else empty end)]
+              | map(select(. != null and . >= $lr.s and . <= $lr.e)) | unique | length) as $reserved |
+            ($lr.e - $lr.s + 1 - $reserved) as $total |
+            ([$addrs[] | select(. >= $r.base and . < $r.base + $r.size)] | unique) as $in_subnet |
+            ([$in_subnet[] | select(. >= $lr.s and . <= $lr.e)] | length) as $used |
+            (($in_subnet | length) - $used) as $static |
+            "\($net_name): \($cidr)   Used: \($used)/\($total)   Free: \([$total - $used, 0] | max)"
+              + "   (IP range \(.lease_range.start_ip)-\(.lease_range.end_ip)"
+              + (if $static > 0 then "; \($static) more outside it" else "" end) + ")"
+          else
+            # /31 and /32 (RFC 3021) have no network/broadcast addresses.
+            ((if $r.prefix >= 31 then $r.size else $r.size - 2 end)
+              - (if .gateway then 1 else 0 end)) as $raw_total |
+            ([$raw_total, 0] | max) as $total |
+            ([$addrs[] | select(. >= $r.base and . < $r.base + $r.size)] | unique | length) as $used |
+            "\($net_name): \($cidr)   Used: \($used)/\($total)   Free: \([$total - $used, 0] | max)"
+          end
+        end
+      end
+    ' | sort) || return 1
+    echo
+    echo "IPv4 Usage Summary (used / assignable):"
+    echo "---------------------------------------"
+    echo "$lines"
+    echo
+}
+
+# ---------- Function: check duplicate subnets ----------
+check_duplicate_subnets() {
+    local duplicates
+    duplicates=$(echo "$inspect_json" | jq -r '
+      .[] |
+      .name as $net |
+      (.subnets // [] | .[] | .subnet // empty) as $sub |
+      "\($sub)|\($net)"
+    ' | sort -u | awk -F'|' '
+      {
+        key=$1; net=$2
+        # Test membership with `in`: a network named "0" is falsy in awk.
+        if (!(key in count)) { seen[key]=net; count[key]=1; }
+        else { seen[key]=seen[key]","net; count[key]++; }
+      }
+      END {
+        for (k in seen) {
+          if (count[k] > 1) {
+            print k " appears in networks: " seen[k]
+          }
+        }
+      }
+    ') || return 1
+
+    if [[ -n "$duplicates" ]]; then
+        echo
+        echo "⚠️  WARNING: Duplicate subnets detected across different networks!"
+        echo "$duplicates" | while read -r line; do
+            echo "   - $line"
+        done
+        echo "   Please ensure each network uses a unique subnet to avoid routing conflicts."
+    fi
+}
+
+# ---------- Function: check overlapping subnets ----------
+# A subnet that contains another network's subnet: the host has a route for
+# both, so one of the networks can take the other's traffic. Identical subnets
+# are left to check_duplicate_subnets.
+check_overlapping_subnets() {
+    local overlaps
+    overlaps=$(printf '%s\n' "$inspect_json" | jq -r '
+      # Colon-separated hex -> numbers.
+      def hex_groups: [split(":")[] | select(. != "") | ascii_downcase | explode
+        | reduce .[] as $c (0; . * 16 + (if $c >= 97 then $c - 87 else $c - 48 end))];
+
+      # Address -> its 16-bit groups (IPv4: 2, IPv6: 8); null if malformed.
+      def groups:
+        if test("^[0-9.]+$") then
+          (split(".") | map(tonumber? // -1)) as $o |
+          if ($o | length) == 4 and all($o[]; . >= 0 and . <= 255)
+          then [$o[0] * 256 + $o[1], $o[2] * 256 + $o[3]] else null end
+        elif test("^[0-9A-Fa-f:]+$") then
+          split("::") as $h |
+          ($h[0] | hex_groups) as $a | (($h[1] // "") | hex_groups) as $b |
+          (if ($h | length) == 1 then $a
+           else $a + [range(0; 8 - ($a | length) - ($b | length)) | 0] + $b end)
+          | if length == 8 then . else null end
+        else null end;
+
+      # True if the first $bits bits of two addresses are the same.
+      def same_prefix($a; $b; $bits):
+        all(range(0; $a | length);
+          ([[$bits - 16 * ., 0] | max, 16] | min) as $n |
+          (reduce range(0; 16 - $n) as $i (1; . * 2)) as $rest |
+          ($a[.] / $rest | floor) == ($b[.] / $rest | floor));
+
+      [ .[] | .name as $net | (.subnets // [] | .[] | .subnet // empty) as $cidr |
+        ($cidr | split("/")) as $p | ($p[1] // "" | tonumber? // null) as $bits |
+        ($p[0] | groups) as $g | select($g != null and $bits != null) |
+        {net: $net, cidr: $cidr, g: $g, bits: $bits} ] as $all |
+      range(0; $all | length) as $i | range(0; $all | length) as $j |
+      $all[$i] as $big | $all[$j] as $small |
+      select($big.net != $small.net and $big.cidr != $small.cidr
+        and ($big.g | length) == ($small.g | length)
+        and ($big.bits < $small.bits or ($big.bits == $small.bits and $i < $j))) |
+      select(same_prefix($big.g; $small.g; $big.bits)) |
+      "\($big.net) (\($big.cidr)) contains \($small.net) (\($small.cidr))"
+    ' | sort -u) || return 1
+
+    if [[ -n "$overlaps" ]]; then
+        echo
+        echo "⚠️  WARNING: Overlapping subnets detected across different networks!"
+        printf '%s\n' "$overlaps" | sed 's/^/   - /'
+        echo "   Traffic for the smaller subnet may go to the wrong network."
+    fi
+}
+
+# ---------- Function: explain why a -c filter matched nothing ----------
+# `podman network inspect` only reports *running* containers attached to a
+# podman network, so a container that is stopped, mid-restart, or using
+# pasta/slirp4netns/host networking is absent even though it exists.
+# Pod members and --network container: users are absent too: the address belongs
+# to the container whose network they share, so name that one.
+# Prints a one-line hint to stderr. Exits with an error if podman cannot answer.
+# Usage: explain_container_miss NAME
+explain_container_miss() {
+    local container_filter="$1" info name state mode owner rc=0
+    pm container exists "$container_filter" 2>/dev/null || rc=$?
+    if (( rc == 1 )); then
+        echo "Hint: no container named '$container_filter' exists." >&2
+        return 0
+    elif (( rc != 0 )); then
+        die "could not check whether container '$container_filter' exists (podman exited $rc)"
+    fi
+    info=$(pm container inspect --format '{{.Name}} {{.State.Status}} {{.HostConfig.NetworkMode}}' \
+        "$container_filter" 2>/dev/null) || info="$container_filter unknown unknown"
+    read -r name state mode <<<"$info"
+    if [[ "$name" != "$container_filter" ]]; then
+        # `podman container exists` also takes IDs; -c compares names only.
+        echo "Hint: '$container_filter' is the ID of container '$name'; use -c $name." >&2
+        return 0
+    fi
+    if [[ "$state" == running && "$mode" == container:* ]]; then
+        owner=$(pm container inspect --format '{{.Name}}' "${mode#container:}" 2>/dev/null) || owner="${mode#container:}"
+        echo "Hint: container '$name' has no address of its own: it shares the network of '$owner'" \
+             "(a pod, or --network container:). Use -c $owner." >&2
+        return 0
+    fi
+    echo "Hint: container '$name' exists (state: $state, network mode: $mode)" \
+         "but is not a running container on a matching podman network." >&2
+}
+
+# Print the -c names that are on no (matching) network, one per line. Those the
+# snapshot lacked are left out: exit_if_incomplete reports them.
+unmatched_containers() {
+    printf '%s\n' "$inspect_json" | jq -r --arg net "$network_filter" --argjson cont "$containers_json" \
+        --arg missing "$missing_containers" '
+        [.[] | select($net == "" or .name == $net) | .containers[]?.name // empty] as $found |
+        [$missing | split("\n")[] | split(" on ")[0]] as $late |
+        ($cont - $found - $late)[]'
+}
+
+# Explain every -c name that matched nothing.
+explain_container_misses() {
+    local names name
+    names=$(unmatched_containers) || die "$RENDER_ERROR"
+    [[ -n "$names" ]] || return 0
+    while IFS= read -r name; do explain_container_miss "$name"; done <<<"$names"
+}
+
+# Exit when the snapshot lacked running containers, naming them on stderr.
+exit_if_incomplete() {
+    [[ -z "$missing_containers" ]] && return 0
+    echo "WARNING: incomplete - running, but missing from podman's network data (restarting?):" >&2
+    printf '%s\n' "$missing_containers" | sed 's/^/   - /' >&2
+    echo "Re-run to get a complete listing." >&2
+    exit "$EXIT_INCOMPLETE"
+}
+
+# Colorize $1; a perl failure costs the colors, never the data.
+colorize() {
+    local colored
+    if colored=$(printf '%s\n' "$1" | colorize_output); then
+        printf '%s\n' "$colored"
+    else
+        echo "WARNING: colorizing failed, showing plain output." >&2
+        printf '%s\n' "$1"
+    fi
+}
+
+# ---------- Main output ----------
+# Every section is built before anything is printed, so a failure produces an
+# error instead of half a report.
+readonly RENDER_ERROR="could not process podman's network data (see error above)"
+report=""
+if [[ "$tree_mode" == true ]]; then
+    tree_output=$(print_tree) || die "$RENDER_ERROR"
+    if [[ -z "$tree_output" ]]; then
+        exit_if_incomplete
+        explain_container_misses
+        no_match "No matching entries found."
+    fi
+    if [[ -n "$network_filter" || -n "$container_filter_text" ]]; then
+        report+="Filter(s) applied: network='$network_filter', container='$container_filter_text'"$'\n\n'
+    fi
+    report+=$(colorize "$tree_output")$'\n'
+else
+    table_output=$(print_table) || die "$RENDER_ERROR"
+    line_count=$(echo "$table_output" | wc -l)
+    if [[ $line_count -le 2 ]]; then
+        exit_if_incomplete
+        explain_container_misses
+        no_match "No matching entries found."
+    fi
+    # Count container rows only, not empty-network placeholder rows
+    data_lines=$(echo "$table_output" | tail -n +3 | grep -vc '(No containers attached)' || true)
+    report+=$(colorize "$table_output")$'\n\n'
+    report+="Displayed: $data_lines container entries (from ${#networks[@]} total networks)"$'\n'
+fi
+
+if [[ "$usage_mode" == true ]]; then
+    usage_output=$(print_usage_summary) || die "$RENDER_ERROR"
+    report+=$(colorize "$usage_output")$'\n\n'
+fi
+
+duplicate_output=$(check_duplicate_subnets) || die "$RENDER_ERROR"
+[[ -n "$duplicate_output" ]] && report+="$duplicate_output"$'\n'
+overlap_output=$(check_overlapping_subnets) || die "$RENDER_ERROR"
+[[ -n "$overlap_output" ]] && report+="$overlap_output"$'\n'
+
+printf '%s' "$report" || die "could not write the report to standard output"
+# With several -c, the report shows the ones that were found.
+unmatched=$(unmatched_containers) || die "$RENDER_ERROR"
+[[ -n "$unmatched" ]] && explain_container_misses
+exit_if_incomplete
+[[ -z "$unmatched" ]] || exit "$EXIT_NO_MATCH"

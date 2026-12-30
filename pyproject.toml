@@ -1,0 +1,63 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "podman-audit-tui"
+dynamic = ["version"]
+description = "Terminal app to audit Podman containers: IP addresses, listening ports, users and root."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.12"
+dependencies = ["textual>=8.2,<9"]
+
+[project.urls]
+Homepage = "https://github.com/upmcplanetracker/podman-audit-tui"
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=9",
+    "pytest-asyncio>=1.5",
+    "ruff>=0.17",
+    "mypy>=2.3",
+]
+
+[project.scripts]
+podman-audit = "podman_audit.cli:main"
+podman-ip-inspector = "podman_audit.cli:ip"
+podman-network-audit = "podman_audit.cli:network"
+inspect-container-users = "podman_audit.cli:users"
+
+[tool.hatch.version]
+path = "podman_audit/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["podman_audit"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "S", "SIM", "RUF", "PL"]
+ignore = [
+    "S603",    # subprocess without a shell: fixed programs, arguments from the app's own widgets
+    "S607",    # podman, bash and sudo are found through PATH on purpose
+    "PLR0913", # explicit arguments preferred
+    "PLR2004", # magic values in tests and limits
+    "RUF001",  # arrows and boxes in UI strings
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "S108"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+packages = ["podman_audit"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"

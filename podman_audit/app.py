@@ -1,0 +1,808 @@
+"""The terminal app: one page per script.
+
+The app never interprets what a script prints. It builds the command line from the checkboxes
+(``tools.py``), runs the script and shows, copies or saves its output.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import codecs
+import contextlib
+import os
+import platform
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from collections.abc import Callable, Iterator, Sequence
+from dataclasses import dataclass, replace
+from datetime import datetime
+from pathlib import Path
+from types import FrameType
+from typing import ClassVar
+
+from rich.text import Text
+from textual import on
+from textual.app import App, ComposeResult, SuspendNotSupported
+from textual.binding import Binding, BindingType
+from textual.containers import Container, Horizontal, ScrollableContainer, Vertical, VerticalScroll
+from textual.content import Content
+from textual.css.query import NoMatches
+from textual.screen import ModalScreen
+from textual.widgets import (
+    Button,
+    Checkbox,
+    Collapsible,
+    Footer,
+    Input,
+    Label,
+    Markdown,
+    Select,
+    SelectionList,
+    Static,
+    TabbedContent,
+    TabPane,
+)
+from textual.widgets.selection_list import Selection
+
+from podman_audit import GITHUB_URL, __version__, clipboard, podman, report
+from podman_audit.privileges import Identity
+from podman_audit.tools import (
+    BY_KEY,
+    TOOLS,
+    Flag,
+    Tool,
+    UsageError,
+    Value,
+    build_args,
+    command_line,
+    exit_text,
+    expand,
+)
+from podman_audit.widgets import Box, PickList, WebLink
+
+HELP_TIMEOUT = 10
+PAGE_ACTIONS = frozenset(
+    ("run", "save", "copy_all", "plain_view", "options", "refresh", "instructions", "page")
+)
+REDRAW = 0.2  # seconds between updates of the output while a script runs
+
+
+@dataclass(frozen=True)
+class Settings:
+    """What survives a restart as root or back. Shared by all pages."""
+
+    page: str = TOOLS[0].key
+    folder: str = ""
+    computer: bool = False  # computer name in file names
+    autosave: bool = False
+
+    def as_args(self) -> list[str]:
+        """The same settings as command-line options."""
+        args = ["--page", self.page, "--save-dir", self.folder]
+        if self.computer:
+            args.append("--hostname")
+        if self.autosave:
+            args.append("--autosave")
+        return args
+
+
+@dataclass(frozen=True)
+class SwitchUser:
+    """Result of the app: start again as root, or as the normal user."""
+
+    root: bool
+    settings: Settings
+
+
+def computer_name() -> str:
+    """This computer's name, without a domain."""
+    return platform.node().split(".")[0]
+
+
+@contextlib.contextmanager
+def on_interrupt(handler: Callable[[int, FrameType | None], object]) -> Iterator[None]:
+    """Handle Ctrl+C with ``handler`` while the app is suspended.
+
+    Otherwise asyncio would take it as a request to end the app.
+    """
+    before = signal.signal(signal.SIGINT, handler)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, before)
+
+
+class InstructionsScreen(ModalScreen[None]):
+    """The short instructions of one script, followed by its own ``--help``."""
+
+    BINDINGS: ClassVar[list[BindingType]] = [Binding("escape,q", "dismiss", "Close")]
+
+    def __init__(self, tool: Tool) -> None:
+        super().__init__()
+        self.tool = tool
+
+    def compose(self) -> ComposeResult:
+        """Lay out the text and the buttons."""
+        url = f"{GITHUB_URL}/blob/main/podman_audit/instructions/{self.tool.key}.md"
+        with Vertical():
+            with VerticalScroll():
+                yield Markdown(self.tool.instructions.read_text("utf-8"), open_links=False)
+                yield Static("", id="help", markup=False)
+            with Horizontal(classes="row"):
+                yield Button("Close (Esc)", id="close", compact=True)
+                yield WebLink("Read on GitHub", url)
+
+    async def on_mount(self) -> None:
+        """Add the script's help; it is read from the script so that it cannot go stale."""
+        self.query_one(VerticalScroll).focus()
+        process = await asyncio.create_subprocess_exec(
+            "bash",
+            str(self.tool.path),
+            "--help",
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+        with contextlib.suppress(TimeoutError):
+            out, _ = await asyncio.wait_for(process.communicate(), HELP_TIMEOUT)
+            self.query_one("#help", Static).update(
+                f"── {self.tool.script} --help ──\n\n{report.plain(report.clean(out.decode()))}"
+            )
+
+    @on(Button.Pressed, "#close")
+    def close(self) -> None:
+        """Close the instructions."""
+        self.dismiss()
+
+    @on(Markdown.LinkClicked)
+    def link(self, event: Markdown.LinkClicked) -> None:
+        """Open links in the text the same way as the others."""
+        if event.href.startswith("https://") and isinstance(self.app, PodmanAuditApp):
+            self.app.open_link(event.href)
+
+
+class ToolPage(Container):
+    """Everything for one script: containers, options, saving and output."""
+
+    def __init__(self, tool: Tool, settings: Settings) -> None:
+        super().__init__(id=f"page-{tool.key}")
+        self.tool = tool
+        self.settings = settings
+        self.result: report.Run | None = None
+        self.process: asyncio.subprocess.Process | None = None
+        self.stopping = False
+        self._version = ""
+        self._raw = ""
+
+    # ── Layout ──────────────────────────────────────────────
+
+    def compose(self) -> ComposeResult:
+        """Lay out the page."""
+        with VerticalScroll(classes="settings", can_focus=False):
+            with Horizontal(classes="row about"):
+                yield Static(self.tool.summary)
+                yield Button("Instructions", id="instructions", compact=True)
+            with Collapsible(title="Containers", id="containers"):
+                with Horizontal(classes="row"):
+                    yield Button("All", id="all", compact=True)
+                    yield Button("None", id="none", compact=True)
+                    yield Button("Refresh", id="refresh", compact=True)
+                yield PickList(id="pick", compact=True)
+                yield Static(self.tool.all_note, classes="note")
+            with (
+                Collapsible(title="Options", collapsed=False, id="options"),
+                Container(id="flags"),
+            ):
+                for flag in self.tool.flags:
+                    yield from self._compose_flag(flag)
+            with Collapsible(title="Save to file", id="saving"):
+                with Horizontal(classes="field"):
+                    yield Label("Folder")
+                    yield Input(self.settings.folder, id="folder", compact=True)
+                with Horizontal(classes="field"):
+                    yield Label("File name")
+                    yield Input(self.tool.script, id="name", compact=True)
+                yield Box(
+                    f"computer name in the file name ({computer_name()})",
+                    self.settings.computer,
+                    id="computer",
+                    compact=True,
+                )
+                yield Box(
+                    "save every run by itself", self.settings.autosave, id="autosave", compact=True
+                )
+                yield Static("", id="preview", classes="note", markup=False)
+        with Vertical(classes="results"):
+            with Horizontal(classes="row actions"):
+                yield Button("Run", id="run", variant="success", compact=True)
+                yield Button("Stop", id="stop", variant="error", compact=True, disabled=True)
+                yield Button("Copy all", id="copy", compact=True, disabled=True)
+                yield Button("Save", id="save", compact=True, disabled=True)
+                yield Button("Plain view", id="plain", compact=True, disabled=True)
+                yield Static("", id="status", markup=False)
+            yield Static("", id="command", markup=False)
+            with ScrollableContainer(id="output"):
+                yield Static("", id="text", markup=False, classes="wrap" if self.tool.wrap else "")
+
+    def _compose_flag(self, flag: Flag) -> Iterator[Checkbox | Horizontal]:
+        text = Content.assemble((flag.label, "bold"), f"  {flag.help}")
+        box = Box(text, flag.ticked, id=f"flag-{flag.key}", compact=True)
+        if flag.value is Value.NONE:
+            yield box
+        elif flag.value is Value.NETWORK:
+            picker = Select[str]([], prompt="network", id=f"value-{flag.key}", compact=True)
+            yield Horizontal(box, picker, classes="valued")
+        else:
+            field = Input(placeholder=flag.placeholder, id=f"value-{flag.key}", compact=True)
+            yield Horizontal(box, field, classes="valued")
+
+    def on_mount(self) -> None:
+        """Show the command and file name for the initial state."""
+        self.refresh_labels()
+
+    # ── State of the widgets ────────────────────────────────
+
+    @property
+    def running(self) -> bool:
+        """True while the script runs."""
+        return self.process is not None
+
+    def chosen(self) -> list[str] | None:
+        """Names of the ticked containers; None if all are ticked (or there are none)."""
+        pick = self.query_one("#pick", SelectionList)
+        if len(pick.selected) == pick.option_count:
+            return None
+        return sorted(pick.selected)
+
+    def ticked(self) -> dict[str, str]:
+        """Keys of the ticked flags with their values."""
+        ticked = {}
+        for flag in self.tool.flags:
+            if not self.query_one(f"#flag-{flag.key}", Checkbox).value:
+                continue
+            value = ""
+            if flag.value is Value.NETWORK:
+                network = self.query_one(f"#value-{flag.key}", Select).value
+                value = network if isinstance(network, str) else ""
+            elif flag.value is not Value.NONE:
+                value = self.query_one(f"#value-{flag.key}", Input).value
+            ticked[flag.key] = value
+        return ticked
+
+    def arguments(self) -> list[str]:
+        """The script's arguments. Raises UsageError if something is missing."""
+        home = self.identity.person.home
+        return build_args(self.tool, self.ticked(), self.chosen(), home)
+
+    @property
+    def identity(self) -> Identity:
+        """Who runs the app."""
+        assert isinstance(self.app, PodmanAuditApp)  # noqa: S101 - for the type checker
+        return self.app.identity
+
+    @property
+    def computer(self) -> str:
+        """Computer name for file names, or nothing if it was not asked for."""
+        return computer_name() if self.query_one("#computer", Checkbox).value else ""
+
+    def refresh_labels(self) -> None:
+        """Update everything that is derived from the other widgets."""
+        pick = self.query_one("#pick", SelectionList)
+        total, count = pick.option_count, len(pick.selected)
+        which = "all" if count == total else "none of" if count == 0 else f"{count} of"
+        self.query_one("#containers", Collapsible).title = f"Containers: {which} {total}"
+        try:
+            command = f"$ {command_line(self.tool, self.arguments(), self.identity.root)}"
+        except UsageError as error:
+            command = f"({error})"
+        self.query_one("#command", Static).update(command)
+        name = report.file_name(
+            self.query_one("#name", Input).value,
+            self.result.started if self.result else None,
+            self.computer,
+        )
+        self.query_one("#preview", Static).update(f"File: {self.folder / name}")
+
+    @property
+    def folder(self) -> Path:
+        """Where reports are saved."""
+        typed = self.query_one("#folder", Input).value.strip()
+        home = self.identity.person.home
+        return Path(expand(typed, home)) if typed else home
+
+    def show_snapshot(self, snapshot: podman.Snapshot) -> None:
+        """Fill the pickers, keeping what was ticked before."""
+        self._version = snapshot.version
+        pick = self.query_one("#pick", SelectionList)
+        names = {pick.get_option_at_index(i).value for i in range(pick.option_count)}
+        everything = len(pick.selected) == pick.option_count
+        ticked = set(pick.selected)
+        shown = [
+            container
+            for container in snapshot.containers
+            if (container.running or not self.tool.running_only)
+            and (self.tool.show_infra or not container.helper)
+        ]
+        with self.prevent(SelectionList.SelectedChanged, Select.Changed):
+            pick.clear_options()
+            pick.add_options(
+                Selection(
+                    self._describe(container),
+                    container.name,
+                    everything or container.name in ticked,
+                )
+                for container in shown
+            )
+            for flag in self.tool.flags:
+                if flag.value is Value.NETWORK:
+                    select = self.query_one(f"#value-{flag.key}", Select)
+                    before = select.value
+                    select.set_options((name, name) for name in snapshot.networks)
+                    if before in snapshot.networks:
+                        select.value = before
+        gone = ticked - {container.name for container in shown}
+        if names and gone and not everything:
+            self.app.notify(f"No longer there: {', '.join(sorted(gone))}", severity="warning")
+        self.refresh_labels()
+
+    def _describe(self, container: podman.Container) -> Content:
+        notes = []
+        if not container.running:
+            notes.append(container.state)
+        if container.helper:
+            notes.append("holds the pod's address")
+        if container.pod:
+            notes.append(f"pod {container.pod}")
+        if self.tool.key == "ip":
+            notes.append(container.networks or "no address of its own on a Podman network")
+        if self.tool.key == "users":
+            notes.append(container.unit or "no unit")
+        return Content.assemble(container.name, (f"  {', '.join(notes)}", "dim"))
+
+    # ── Events ──────────────────────────────────────────────
+
+    @on(Button.Pressed)
+    def button(self, event: Button.Pressed) -> None:
+        """Run the action of the button that was pressed."""
+        event.stop()
+        app = self.app
+        assert isinstance(app, PodmanAuditApp)  # noqa: S101 - for the type checker
+        match event.button.id:
+            case "all":
+                self.query_one("#pick", SelectionList).select_all()
+            case "none":
+                self.query_one("#pick", SelectionList).deselect_all()
+            case "refresh":
+                app.action_refresh()
+            case "instructions":
+                app.action_instructions()
+            case "run":
+                self.start()
+            case "stop":
+                self.stop()
+            case "copy":
+                self.copy_all()
+            case "save":
+                self.save()
+            case "plain":
+                app.action_plain_view()
+
+    @on(SelectionList.SelectedChanged)
+    def picked(self) -> None:
+        """Containers were ticked or unticked."""
+        self.refresh_labels()
+
+    @on(Checkbox.Changed)
+    def toggled(self, event: Checkbox.Changed) -> None:
+        """A flag or save setting was changed."""
+        ident = event.checkbox.id or ""
+        for flag in self.tool.flags:
+            if ident == f"flag-{flag.key}" and event.value:
+                for other in flag.excludes:
+                    self.query_one(f"#flag-{other}", Checkbox).value = False
+        if ident in {"computer", "autosave"}:
+            self.post_settings()
+        self.refresh_labels()
+
+    @on(Input.Changed)
+    @on(Select.Changed)
+    def typed(self, event: Input.Changed | Select.Changed) -> None:
+        """A value was entered: tick the flag it belongs to."""
+        ident = event.control.id or ""
+        if ident.startswith("value-"):
+            box = self.query_one(f"#flag-{ident.removeprefix('value-')}", Checkbox)
+            box.value = isinstance(event.value, str) and bool(event.value.strip())
+        elif ident == "folder":
+            self.post_settings()
+        self.refresh_labels()
+
+    def post_settings(self) -> None:
+        """Hand the save settings to the other pages."""
+        app = self.app
+        if isinstance(app, PodmanAuditApp):
+            app.share_settings(self)
+
+    def take_settings(self, folder: str, computer: bool, autosave: bool) -> None:
+        """Take over the save settings of another page."""
+        with self.prevent(Input.Changed, Checkbox.Changed):
+            self.query_one("#folder", Input).value = folder
+            self.query_one("#computer", Checkbox).value = computer
+            self.query_one("#autosave", Checkbox).value = autosave
+        self.refresh_labels()
+
+    # ── Running ─────────────────────────────────────────────
+
+    def start(self) -> None:
+        """Run the script with the current settings."""
+        if self.running:
+            self.app.notify("Already running", severity="warning")
+            return
+        try:
+            args = self.arguments()
+        except UsageError as error:
+            self.app.notify(str(error), severity="error")
+            return
+        self.run_worker(self._run(args), exclusive=True)
+
+    async def _run(self, args: Sequence[str]) -> None:
+        self.stopping = False
+        self.result = None
+        self._raw = ""
+        started = datetime.now().astimezone()
+        clock = time.monotonic()
+        output = self.query_one("#output", ScrollableContainer)
+        env = {**os.environ, "COLUMNS": str(max(output.size.width - 4, 40))}
+        code = -1
+        try:
+            # A session of its own: Stop reaches the script and the podman it is waiting for,
+            # and Ctrl+C in the terminal does not.
+            self.process = await asyncio.create_subprocess_exec(
+                "bash",
+                str(self.tool.path),
+                *args,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+                env=env,
+                start_new_session=True,
+            )
+            self._show_state("Running...")
+            await self._read(self.process)
+            code = await self.process.wait()
+        except OSError as error:
+            self._raw += f"Cannot run {self.tool.script}: {error}\n"
+        finally:
+            if self.process and self.process.returncode is None:
+                self._signal(signal.SIGTERM)
+            self.process = None
+        self.result = report.Run(
+            tool=self.tool,
+            command=command_line(self.tool, args, self.identity.root),
+            started=started,
+            seconds=time.monotonic() - clock,
+            code=code,
+            text=report.clean(self._raw),
+            podman=self._version,
+        )
+        self._draw()
+        output.scroll_home(animate=False)
+        self._show_result(self.result)
+        self.refresh_labels()
+        if self.query_one("#autosave", Checkbox).value and not self.stopping:
+            self.save()
+
+    async def _read(self, process: asyncio.subprocess.Process) -> None:
+        """Collect the output, showing it as it comes."""
+        assert process.stdout  # noqa: S101 - for the type checker
+        decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        due = 0.0
+        while chunk := await process.stdout.read(65536):
+            self._raw += decoder.decode(chunk)
+            now = time.monotonic()
+            if now >= due:
+                self._draw()
+                self.query_one("#output", ScrollableContainer).scroll_end(animate=False)
+                # Long output takes longer to draw: never spend most of the time on that.
+                due = time.monotonic() + max(REDRAW, 5 * (time.monotonic() - now))
+        self._raw += decoder.decode(b"", final=True)
+
+    def _draw(self) -> None:
+        text = Text.from_ansi(report.clean(self._raw))
+        self.query_one("#text", Static).update(Content.from_rich_text(text))
+
+    def _show_state(self, text: str, style: str = "") -> None:
+        status = self.query_one("#status", Static)
+        status.update(text)
+        status.set_classes(style)
+        busy = self.running
+        self.query_one("#run", Button).disabled = busy
+        stop = self.query_one("#stop", Button)
+        stop.disabled = not busy
+        stop.label = "Stop"
+        for name in ("copy", "save", "plain"):
+            self.query_one(f"#{name}", Button).disabled = self.result is None
+
+    def _show_result(self, run: report.Run) -> None:
+        lines = run.text.count("\n")
+        style = "good" if run.code == 0 else "warn" if run.code > 1 else "bad"
+        meaning = (
+            "stopped, output is incomplete" if self.stopping else exit_text(run.tool, run.code)
+        )
+        self._show_state(f"Exit {run.code}: {meaning} ({lines} lines, {run.seconds:.1f}s)", style)
+
+    def _signal(self, number: signal.Signals) -> None:
+        if self.process and self.process.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(self.process.pid, number)
+
+    def stop(self) -> None:
+        """Stop the script. It gets time to clean up; a second press kills it."""
+        if not self.running:
+            return
+        if self.stopping:
+            self._signal(signal.SIGKILL)
+            return
+        self.stopping = True
+        self._signal(signal.SIGTERM)
+        self.query_one("#stop", Button).label = "Kill"
+        self.query_one("#status", Static).update("Stopping, cleaning up...")
+
+    # ── Using the output ────────────────────────────────────
+
+    def copy_all(self) -> None:
+        """Copy the whole output, without colors."""
+        if self.result:
+            self.app.copy_to_clipboard(report.plain(self.result.text))
+
+    def save(self) -> None:
+        """Save the output to a file."""
+        if not self.result:
+            self.app.notify("Nothing to save yet: run it first", severity="warning")
+            return
+        name = report.file_name(
+            self.query_one("#name", Input).value, self.result.started, self.computer
+        )
+        content = report.render(self.result, self.identity, self.computer)
+        try:
+            path = report.save(self.folder, name, content, self.identity)
+        except OSError as error:
+            self.app.notify(f"Not saved: {error}", severity="error", timeout=10)
+        else:
+            self.app.notify(f"Saved: {path}", timeout=10)
+
+
+class PodmanAuditApp(App[SwitchUser]):
+    """All pages, the top bar, and switching between rootless and root."""
+
+    TITLE = "podman-audit"
+    CSS_PATH = "app.tcss"
+    ENABLE_COMMAND_PALETTE = False
+    HORIZONTAL_BREAKPOINTS = [  # noqa: RUF012 - declared by Textual as an instance variable
+        (0, "-narrow"),
+        (76, "-medium"),
+        (100, "-roomy"),
+        (150, "-wide"),
+    ]
+    BINDINGS: ClassVar[list[BindingType]] = [
+        Binding("r", "run", "Run"),
+        Binding("s", "save", "Save"),
+        Binding("c", "copy_all", "Copy all"),
+        Binding("p", "plain_view", "Plain view"),
+        Binding("o", "options", "Options"),
+        Binding("f5", "refresh", "Refresh"),
+        Binding("question_mark", "instructions", "Instructions"),
+        *(
+            Binding(str(number), f"page('{tool.key}')", tool.title, show=False)
+            for number, tool in enumerate(TOOLS, 1)
+        ),
+        Binding("q", "quit", "Quit"),
+    ]
+
+    def __init__(self, identity: Identity, settings: Settings) -> None:
+        super().__init__()
+        self.identity = identity
+        self.settings = replace(settings, folder=settings.folder or str(identity.person.home))
+
+    def compose(self) -> ComposeResult:
+        """Lay out the top bar and the pages."""
+        user = self.identity.user.name
+        with Horizontal(id="bar", classes="root" if self.identity.root else ""):
+            yield Static(f"podman-audit {__version__}", id="title")
+            yield Static(
+                f"ROOT on {computer_name()}"
+                if self.identity.root
+                else f"rootless: {user}@{computer_name()}",
+                id="who",
+                markup=False,
+            )
+            yield Static("", id="version", markup=False)
+            if not self.identity.root:
+                yield Button("Restart as root", id="switch", compact=True)
+            elif self.identity.caller:
+                yield Button(
+                    f"Restart rootless ({self.identity.caller.name})", id="switch", compact=True
+                )
+            yield WebLink("GitHub ↗", GITHUB_URL, id="github")
+        with TabbedContent(initial=f"tab-{self.settings.page}"):
+            for tool in TOOLS:
+                with TabPane(tool.title, id=f"tab-{tool.key}"):
+                    yield ToolPage(tool, self.settings)
+        yield Footer()
+
+    def on_mount(self) -> None:
+        """Ask Podman for the containers."""
+        self.action_refresh()
+        self.page.query_one("#run", Button).focus()
+
+    @property
+    def page(self) -> ToolPage:
+        """The page that is shown."""
+        key = self.query_one(TabbedContent).active.removeprefix("tab-")
+        return self.query_one(f"#page-{key}", ToolPage)
+
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        """No page keys while the instructions are open."""
+        blocked = action in PAGE_ACTIONS and isinstance(self.screen, ModalScreen)
+        return not blocked
+
+    def share_settings(self, source: ToolPage) -> None:
+        """Use the save settings of one page on all pages."""
+        folder = source.query_one("#folder", Input).value
+        computer = source.query_one("#computer", Checkbox).value
+        autosave = source.query_one("#autosave", Checkbox).value
+        for page in self.query(ToolPage):
+            if page is not source:
+                page.take_settings(folder, computer, autosave)
+
+    # ── Actions ─────────────────────────────────────────────
+
+    def action_page(self, key: str) -> None:
+        """Show a page."""
+        if key in BY_KEY:
+            self.query_one(TabbedContent).active = f"tab-{key}"
+            # Focus left behind on the old page would bring that page back.
+            self.query_one(f"#page-{key} #run", Button).focus()
+
+    def action_run(self) -> None:
+        """Run the script of the current page."""
+        self.page.start()
+
+    def action_options(self) -> None:
+        """Give the whole page to the output, or bring the settings back."""
+        settings = self.page.query_one(".settings")
+        settings.display = not settings.display
+        if not settings.display:
+            self.page.query_one("#output").focus()
+
+    def action_save(self) -> None:
+        """Save the output of the current page."""
+        self.page.save()
+
+    def action_copy_all(self) -> None:
+        """Copy the output of the current page."""
+        self.page.copy_all()
+
+    def action_instructions(self) -> None:
+        """Show the instructions of the current page."""
+        self.push_screen(InstructionsScreen(self.page.tool))
+
+    def action_refresh(self) -> None:
+        """Read the containers and networks again."""
+        self.run_worker(self._refresh(), group="refresh", exclusive=True)
+
+    async def _refresh(self) -> None:
+        # Looked up first: by the time Podman answers, the instructions may cover the pages.
+        version = self.query_one("#version", Static)
+        pages = [*self.query(ToolPage)]
+        snapshot = await podman.snapshot()
+        if snapshot.error:
+            self.notify(f"Podman: {snapshot.error}", severity="error", timeout=15)
+        else:
+            version.update(f"Podman {snapshot.version}")
+        with contextlib.suppress(NoMatches):  # the app is closing, and the pages are gone
+            for page in pages:
+                page.show_snapshot(snapshot)
+
+    def action_plain_view(self) -> None:
+        """Print the output to the normal terminal, where its own mouse selection works."""
+        result = self.page.result
+        if result is None:
+            return
+        try:
+            with self.suspend(), on_interrupt(signal.default_int_handler):
+                print(f"\n$ {result.command}\n\n{result.text}\x1b[0m")
+                print("Select and copy with your terminal, then press Enter to go back.")
+                with contextlib.suppress(EOFError, KeyboardInterrupt):
+                    input()
+        except SuspendNotSupported:
+            self.notify("Not possible in this terminal", severity="error")
+
+    def copy_to_clipboard(self, text: str) -> None:
+        """Copy with the desktop's tool, or by asking the terminal (OSC 52)."""
+        lines = text.count("\n") + (not text.endswith("\n"))
+        message = f"Copied {lines} line{'s' if lines != 1 else ''}."
+        if not clipboard.copy(text):
+            super().copy_to_clipboard(text)
+            message += " Nothing to paste? Your terminal blocks this: use Plain view (p)."
+        self.notify(message)
+
+    def open_link(self, url: str) -> None:
+        """Open a link in the browser of this desktop, or copy it (over SSH, or as root)."""
+        desktop = os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY")
+        opener = shutil.which("xdg-open")
+        if desktop and opener and "SSH_CONNECTION" not in os.environ and not self.identity.root:
+            subprocess.Popen(
+                [opener, url],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            self.notify(f"Opening {url}")
+            return
+        if not clipboard.copy(url):
+            super().copy_to_clipboard(url)
+        self.notify(f"Link copied: {url}", timeout=10)
+
+    @on(WebLink.Opened)
+    def link(self, event: WebLink.Opened) -> None:
+        """A link was opened."""
+        self.open_link(event.url)
+
+    @on(Button.Pressed, "#switch")
+    def switch_user(self) -> None:
+        """Restart as root, or as the user who called sudo."""
+        if any(page.running for page in self.query(ToolPage)):
+            self.notify("Stop the running script first", severity="warning")
+            return
+        if not self.identity.root and not self._sudo_works():
+            return
+        page = self.page
+        settings = Settings(
+            page.tool.key,
+            str(page.folder),
+            page.query_one("#computer", Checkbox).value,
+            page.query_one("#autosave", Checkbox).value,
+        )
+        self.exit(SwitchUser(not self.identity.root, settings))
+
+    def _sudo_works(self) -> bool:
+        """Let sudo ask for the password while the app is still there to come back to."""
+        if not shutil.which("sudo"):
+            self.notify("sudo is not installed", severity="error")
+            return False
+        try:
+            with self.suspend(), on_interrupt(lambda *_: None):
+                print("\npodman-audit: restarting as root, to see the containers of root.")
+                ok = subprocess.run(["sudo", "--", "true"], check=False).returncode == 0
+        except SuspendNotSupported:
+            self.notify("Not possible in this terminal", severity="error")
+            return False
+        if not ok:
+            self.notify("sudo refused, still rootless", severity="error")
+        return ok
+
+    async def action_quit(self) -> None:
+        """Stop running scripts, so that they can clean up, then quit."""
+        pages = [page for page in self.query(ToolPage) if page.running]
+        if pages:
+            self.notify("Stopping the running script...")
+            for page in pages:
+                if not page.stopping:
+                    page.stop()
+            with contextlib.suppress(TimeoutError):
+                async with asyncio.timeout(10):
+                    while any(page.running for page in pages):
+                        await asyncio.sleep(0.1)
+        self.exit()
+
+
+def run(identity: Identity, settings: Settings) -> SwitchUser | None:
+    """Show the app. Returns a request to restart, or None to quit."""
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        print("podman-audit: the app needs a terminal. See podman-audit --help", file=sys.stderr)
+        raise SystemExit(1)
+    return PodmanAuditApp(identity, settings).run()
