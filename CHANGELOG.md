@@ -2,6 +2,10 @@
 
 Newest first.
 
+## v1.2.1
+
+- When it starts, the app also says so if you are on the latest version, for 5 seconds.
+
 ## v1.2.0
 
 - The app looks for a newer release when it starts, says so, and lights up `Update`. Nothing is downloaded or installed by itself. `--no-update-check` turns it off.
