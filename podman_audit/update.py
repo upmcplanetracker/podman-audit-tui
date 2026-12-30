@@ -224,6 +224,11 @@ def _is_our_clone(folder: Path) -> bool:
     return origin.stdout.strip().removesuffix(".git").endswith(f"/{NAME}")
 
 
+def is_uv_tool(prefix: Path) -> bool:
+    """True for a copy installed by uv, also where UV_TOOL_DIR is a folder with another name."""
+    return prefix.name == NAME and (prefix / "uv-receipt.toml").is_file()
+
+
 def make_plan(
     release: Release,
     prefix: Path | None = None,
@@ -242,7 +247,7 @@ def make_plan(
         extra = ["--global"] if everyone else []
         plan = Plan((("pipx", "install", "--force", *extra, release.spec),))
         owned = prefix
-    elif prefix.parts[-2:] == ("tools", NAME):
+    elif is_uv_tool(prefix):
         plan = Plan((("uv", "tool", "install", "--force", release.spec),))
         owned = prefix
     elif not (folder / LAUNCHER).is_file():

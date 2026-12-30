@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from podman_audit import __version__
 from podman_audit.privileges import Identity, User
 from podman_audit.report import Run, clean, file_name, plain, render, safe_name, save
 from podman_audit.tools import BY_KEY
@@ -27,6 +28,15 @@ def test_clean_keeps_colors_only() -> None:
     )
     assert "\x1b" not in plain(clean(text))
     assert plain("\x1b[1;32mok\x1b[0m") == "ok"
+
+
+def test_clean_drops_characters_that_reverse_text() -> None:
+    assert clean("root\u202etoor\u2066x\u2069\u200f é ✗ →") == "roottoorx é ✗ →"
+
+
+def test_docs_download_the_current_version() -> None:
+    docs = Path(__file__).parents[2] / "docs/CONFIGURATION.md"
+    assert f"/archive/refs/tags/v{__version__}.tar.gz" in docs.read_text("utf-8")
 
 
 @pytest.mark.parametrize(

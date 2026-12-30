@@ -31,4 +31,9 @@
 ## v1.3.1
 
 - [x] Pipes into `grep -q` that could fail at random, `cp -R` (ShellCheck 0.12)
-- [ ] Merge, then release v1.3.1
+- [x] Merge, then release v1.3.1
+
+## v1.3.2
+
+- [x] Audit: docs, uv in a folder of your own, characters that reverse text
+- [ ] Merge, then release v1.3.2

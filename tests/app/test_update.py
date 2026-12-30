@@ -134,9 +134,10 @@ RELEASE = Release((1, 3, 0), FILES, CHANGELOG, GOOD)
 def test_plan_for_pipx_and_uv(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("shutil.which", lambda name: f"/usr/bin/{name}")
     pipx = tmp_path / "pipx/venvs/podman-audit-tui"
-    uv = tmp_path / "uv/tools/podman-audit-tui"
+    uv = tmp_path / "any/podman-audit-tui"  # UV_TOOL_DIR can be any folder
     for folder in (pipx, uv):
         folder.mkdir(parents=True)
+    (uv / "uv-receipt.toml").touch()
     spec = RELEASE.spec
     assert update.make_plan(RELEASE, pipx).commands == (("pipx", "install", "--force", spec),)
     assert update.make_plan(RELEASE, uv).commands == (("uv", "tool", "install", "--force", spec),)
