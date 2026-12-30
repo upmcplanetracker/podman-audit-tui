@@ -63,6 +63,8 @@ podman-audit
 
 Or keep the folder elsewhere and link to it: `ln -s ~/apps/podman-audit-tui/podman-audit ~/bin/`.
 
+If the shell says `command not found`, the folder is not on your PATH, or the shell has not noticed yet: run `exec bash -l`, or log out and back in.
+
 The first start installs Textual into `.podman-audit-venv` in the same folder, which takes a moment and needs the network. The folder can be moved. To remove it all, delete `podman-audit`, `podman_audit/` and `.podman-audit-*`. If you also installed it with pipx, the one that comes first in your PATH runs: `type -a podman-audit`.
 
 ## Choosing containers
@@ -107,6 +109,8 @@ The old commands (`podman-ip-inspector`, `podman-network-audit`, `inspect-contai
 ```bash
 rm -f ~/.local/bin/{podman-ip-inspector,podman-network-audit,inspect-container-users}
 ```
+
+If pipx notes that a command "was already on your PATH" somewhere else, such as `/usr/local/bin`, an old copy is still there and may run instead of the new one. `type -a podman-ip-inspector` lists them all; remove the old ones (in `/usr/local/bin` with sudo).
 
 New in the scripts: `-c` can be repeated in `podman-ip-inspector`, and `inspect-container-users` has `-c` and `--all`.
 

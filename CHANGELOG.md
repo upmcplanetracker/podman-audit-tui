@@ -2,6 +2,11 @@
 
 Newest first.
 
+## v1.1.1
+
+- README: reload the shell after installing if `podman-audit` is not found, and how to find old copies of the scripts.
+- Copies without pipx say the same after their first start, if they are not on the PATH.
+
 ## v1.1.0
 
 **App**
