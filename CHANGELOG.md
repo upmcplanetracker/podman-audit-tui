@@ -2,6 +2,12 @@
 
 Newest first.
 
+## v1.3.2
+
+- `u` also works for a copy that uv keeps in a folder of your own (`UV_TOOL_DIR`). `--uninstall` already did.
+- Characters that make a terminal show text in reverse are removed from the output, like escape sequences.
+- The download command in the docs fetched v1.1.0. A test now keeps it at the current version.
+
 ## v1.3.1
 
 - `inspect-container-users` 1.4.1: a container with a very long process list could be reported as "podman top matched no process to a host user" although its processes were matched.

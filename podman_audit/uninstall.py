@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from podman_audit.tools import PACKAGE
-from podman_audit.update import LAUNCHER, NAME, PREVIOUS
+from podman_audit.update import LAUNCHER, NAME, PREVIOUS, is_uv_tool
 
 VENV = ".podman-audit-venv"  # made by the launcher
 STAGING = ".podman-audit-new-*"  # left over if an update was killed
@@ -67,7 +67,7 @@ def make_removal(
         everyone = prefix.is_relative_to(os.environ.get("PIPX_GLOBAL_HOME", "/opt/pipx"))
         removal = Removal(("pipx", "uninstall", *(["--global"] if everyone else []), NAME))
         owned = prefix
-    elif prefix.name == NAME and (prefix / "uv-receipt.toml").is_file():
+    elif is_uv_tool(prefix):
         removal = Removal(("uv", "tool", "uninstall", NAME))
         owned = prefix
     elif not (folder / LAUNCHER).is_file():

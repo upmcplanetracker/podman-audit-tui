@@ -77,7 +77,7 @@ Before v1.3.0 there is no `--uninstall`: use the command from the table, or dele
 
 ```bash
 sudo apt install python3-venv jq bsdextrautils perl
-curl -L https://github.com/upmcplanetracker/podman-audit-tui/archive/refs/tags/v1.1.0.tar.gz |
+curl -L https://github.com/upmcplanetracker/podman-audit-tui/archive/refs/tags/v1.3.2.tar.gz |
   tar xz -C ~/bin --strip-components=1 --wildcards '*/podman-audit' '*/podman_audit'
 podman-audit
 ```
@@ -148,7 +148,7 @@ for t in ip network users; do bash tests/$t/real-podman.sh; done        # your p
 REAL_PODMAN=1 pytest tests/app/test_real_podman.py                      # the app, your podman
 ```
 
-A release is what `u` finds, so after merging: raise the version, then `gh release create vX.Y.Z`.
+A release is what `u` finds, so after merging: raise the version (also in the download command above), then `gh release create vX.Y.Z`.
 
 The app sets `PODMAN_AUDIT_PROGRESS` to a file, and the scripts write `DONE TOTAL ACTIVITY` to it at every step. Without the variable they write nothing.
 
