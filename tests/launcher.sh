@@ -22,6 +22,14 @@ run() { OUT=$("$@" 2>"$T/err"); RC=$?; ERR=$(cat "$T/err"); }
 is() { [[ "$1" == "$2" ]] || { echo "       expected '$2', got '$1'"; return 1; }; }
 has() { [[ "$1" == *"$2"* ]] || { echo "       missing '$2' in '$1'"; return 1; }; }
 
+# An installed podman-audit would count as "on the PATH" below: leave its folder out.
+while other=$(command -v podman-audit); do
+    PATH=":$PATH:"
+    PATH="${PATH//":${other%/*}:"/:}"
+    PATH="${PATH#:}"
+    PATH="${PATH%:}"
+done
+
 echo "Directly in a folder on the PATH, next to other things"
 bin="$T/my bin"
 mkdir -p "$bin/docs"
