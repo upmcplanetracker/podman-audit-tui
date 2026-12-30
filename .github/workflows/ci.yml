@@ -60,6 +60,8 @@ jobs:
           for command in podman-audit podman-ip-inspector podman-network-audit inspect-container-users; do
             "$command" --version
           done
+          podman-audit --uninstall --yes
+          if pipx list --short | grep podman-audit-tui; then exit 1; fi
       - name: A copy without pipx works and updates itself
         run: bash tests/launcher.sh
 

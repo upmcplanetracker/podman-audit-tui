@@ -2,6 +2,10 @@
 
 Newest first.
 
+## v1.3.0
+
+- `podman-audit --uninstall` deletes the app, however it was installed. It shows what goes and asks first.
+
 ## v1.2.0
 
 - The app looks for a newer release when it starts, says so, and lights up `Update`. Nothing is downloaded or installed by itself. `--no-update-check` turns it off.

@@ -32,6 +32,8 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("-V", "--version", action="version", version=f"podman-audit {__version__}")
     parser.add_argument("--root", action="store_true", help="run as root, through sudo")
+    parser.add_argument("--uninstall", action="store_true", help="delete podman-audit; asks first")
+    parser.add_argument("-y", "--yes", action="store_true", help="with --uninstall: do not ask")
     app = parser.add_argument_group("app")
     app.add_argument("--page", choices=[*BY_KEY], default=TOOLS[0].key, help="page to start on")
     app.add_argument("--save-dir", metavar="DIR", default="", help="folder for saved reports")
@@ -91,10 +93,19 @@ def _open_app(identity: Identity, options: argparse.Namespace) -> None:
 def main(argv: Sequence[str] | None = None) -> None:
     """Entry point of ``podman-audit``."""
     argv = sys.argv[1:] if argv is None else list(argv)
-    options = _parser().parse_args(argv)
+    parser = _parser()
+    options = parser.parse_args(argv)
+    if options.uninstall and options.script:
+        parser.error("--uninstall removes all of podman-audit, not one script")
+    if options.yes and not options.uninstall:
+        parser.error("--yes only goes with --uninstall")
     identity = identify()
     if options.root and not identity.root:
         _replace(root_command(argv))
+    if options.uninstall:
+        from podman_audit.uninstall import uninstall  # noqa: PLC0415 - rarely needed
+
+        raise SystemExit(uninstall(options.yes))
     if options.script:
         run_script(BY_KEY[options.script], options.args)
     _open_app(identity, options)

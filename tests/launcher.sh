@@ -86,6 +86,15 @@ check "the old version is kept" grep -q '0.9.0' "$copy/.podman-audit-previous/po
 check "other files are left alone" is "$(cat "$copy/docs/README.md")" mine
 check "nothing is left over" is "$(find "$copy" -maxdepth 1 -name '.podman-audit-new-*')" ""
 
+echo "Uninstalling"
+run "$copy/podman-audit" --uninstall </dev/null
+check "does not delete without asking" is "$RC $(test -e "$copy/podman-audit" && echo there)" "1 there"
+ln -s "$copy/podman-audit" "$T/podman-audit"
+PATH="$T:$PATH" run "$copy/podman-audit" --uninstall --yes
+check "exit 0" is "$RC$ERR" 0
+check "only other files are left" is "$(cd "$copy" && find . -type f)" ./docs/README.md
+check "the link is gone too" is "$(find "$T" -maxdepth 1 -name podman-audit)" ""
+
 echo "A clone"
 git -C "$ROOT" rev-parse --git-dir >/dev/null 2>&1 && {
     # shellcheck disable=SC2030,SC2031
@@ -112,6 +121,8 @@ assert app.install(release, plan)
 P
     check "fast-forwards" is "$RC" 0
     check "to the release, not beyond" is "$(tail -n1 "$T/clone/podman_audit/__init__.py")" "# newer"
+    run "$T/clone/podman-audit" --uninstall --yes
+    check "uninstall leaves a clone alone" is "$RC $(test -e "$T/clone/podman-audit" && echo there)" "1 there"
     check "the clone stays clean" is "$(git -C "$T/clone" status --porcelain)" ""
 }
 
