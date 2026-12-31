@@ -57,7 +57,7 @@ def home(tmp_path: Path) -> Path:
 @pytest.fixture
 def identity(home: Path) -> Identity:
     """A normal user."""
-    return Identity(User("eric", 1000, 1000, home), None)
+    return Identity(User("anna", 1000, 1000, home), None)
 
 
 @pytest.fixture
@@ -91,7 +91,7 @@ def app(stub: Path, script: Path, copied: list[str], identity: Identity) -> Podm
 @pytest.fixture
 def root_app(stub: Path, script: Path, copied: list[str], home: Path) -> PodmanAuditApp:
     """The app as root, started by a normal user."""
-    caller = User("eric", 1000, 1000, home)
+    caller = User("anna", 1000, 1000, home)
     return PodmanAuditApp(
         Identity(User("root", 0, 0, Path("/root")), caller), replace(Settings(), page="users")
     )

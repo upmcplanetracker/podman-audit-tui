@@ -567,12 +567,12 @@ async def test_update_that_cannot_be_installed(
     offer(monkeypatch, (99, 0, 0))
 
     def fail(_: update.Release) -> update.Plan:
-        raise update.UpdateError("This copy belongs to eric.")
+        raise update.UpdateError("This copy belongs to anna.")
 
     monkeypatch.setattr(update, "make_plan", fail)
     async with app.run_test(size=SIZE) as pilot:
         await ready(pilot)
-        assert "belongs to eric" in await headline(app, pilot)
+        assert "belongs to anna" in await headline(app, pilot)
         assert app.screen.query_one("#install", Button).disabled
 
 

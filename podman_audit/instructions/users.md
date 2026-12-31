@@ -21,7 +21,7 @@ Without the app: `podman-audit users -q`
 
 - **Running ONLY as root**: worth a look first.
 - **Running as root + other users**: typical for images with an init (s6, PUID/PGID).
-- `live: root->eric`: root inside the container is `eric` on the host.
+- `live: root->anna`: root inside the container is `anna` on the host.
 - `[root = host user]`: container root is your own account.
 - `started Ns ago`: root may only be startup work. Run it again later.
 

@@ -19,7 +19,7 @@ from podman_audit.tools import (
     exit_text,
 )
 
-HOME = Path("/home/eric")
+HOME = Path("/home/anna")
 NOT_IN_APP = {"-h", "--help", "-V", "--version", "-c", "--container"}  # Instructions; the picker
 
 
@@ -70,8 +70,8 @@ def test_build_args() -> None:
     assert build_args(
         users, {"quiet": "", "log-dir": "~/my logs", "dirs": "~/units '/srv/a b'"}, ["x"], HOME
     ) == [
-        *("-q", "--log-dir", "/home/eric/my logs", "-c", "x"),
-        *("--", "/home/eric/units", "/srv/a b"),
+        *("-q", "--log-dir", "/home/anna/my logs", "-c", "x"),
+        *("--", "/home/anna/units", "/srv/a b"),
     ]
 
 

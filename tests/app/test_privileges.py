@@ -50,8 +50,8 @@ def test_commands() -> None:
         "--page",
         "ip",
     ]
-    missing = User("eric", 987654, 987654, Path("/home/eric"))
-    assert user_command(missing, ["x"]) == ["sudo", "-H", "-u", "eric", "--", "env", *SELF, "x"]
+    missing = User("anna", 987654, 987654, Path("/home/anna"))
+    assert user_command(missing, ["x"]) == ["sudo", "-H", "-u", "anna", "--", "env", *SELF, "x"]
 
 
 def test_cli_replaces_itself(monkeypatch: pytest.MonkeyPatch) -> None:

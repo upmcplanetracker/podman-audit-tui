@@ -4,7 +4,7 @@ Runs all three scripts on all containers and puts the result in one report with 
 
 ```
 $ podman-audit all
-2026-12-30 07:05, eric: 4 containers: 1 only as root, 1 as root and others, 1 not as root, 1 not running
+2026-12-30 07:05, anna: 4 containers: 1 only as root, 1 as root and others, 1 not as root, 1 not running
 
 CONTAINER  RUNS                               NETWORK  PORTS
 backup     not running                        -        -

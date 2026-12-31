@@ -65,11 +65,11 @@ def test_file_name() -> None:
 def test_render(identity: Identity) -> None:
     text = render(run(), identity)
     assert "# Date:    2026-12-30 07:05:09 +0000\n" in text
-    assert "# User:    eric (uid 1000, rootless)\n" in text
+    assert "# User:    anna (uid 1000, rootless)\n" in text
     assert "# Exit:    0 (success)\n" in text
     assert text.endswith("\n\nweb up\n")
     assert "Host:" not in text  # not asked for
-    assert "# Host:    pihole1\n" in render(run(), identity, "pihole1")
+    assert "# Host:    server1\n" in render(run(), identity, "server1")
 
 
 def test_save_never_overwrites(tmp_path: Path, identity: Identity) -> None:
