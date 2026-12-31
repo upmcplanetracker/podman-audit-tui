@@ -42,4 +42,10 @@
 
 - [x] `podman-audit all`: one report, one exit status
 - [x] `--compare`, `--json`, `--notify`
-- [ ] Merge, then release v1.4.0
+- [x] Merge, then release v1.4.0
+
+## README pictures
+
+- [x] New pictures from v1.4.0 with made-up containers: all three pages
+- [x] Docs compared with `--help` of the app and the scripts
+- [x] PR (docs only, no release)
