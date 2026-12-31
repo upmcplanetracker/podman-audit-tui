@@ -2,7 +2,18 @@
 
 A terminal app that answers three questions about your Podman containers: which **IP addresses** do they have, what do they **listen on**, and which of them **run as root**? Works with Podman 5 and 6, rootless or root.
 
-![podman-audit](docs/screenshot.svg)
+![IP addresses: networks, containers and their addresses](docs/screenshot.svg)
+
+![Users and root: which containers run as root](docs/screenshot-users.svg)
+
+<details>
+<summary>Listening ports</summary>
+
+![Listening ports: what each container listens on, and its published ports](docs/screenshot-ports.svg)
+
+</details>
+
+The pictures show made-up containers.
 
 > [!WARNING]
 > **AI warning:** this project was built heavily with Claude (Anthropic). Read it before you run it.
