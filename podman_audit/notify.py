@@ -1,6 +1,6 @@
 """Send a message to ntfy or to a webhook.
 
-The settings file has the same three settings as the alerts of Eric's other scripts.
+The settings file has the same three settings as the alerts of the author's other scripts.
 """
 
 from __future__ import annotations

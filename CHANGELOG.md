@@ -2,6 +2,10 @@
 
 Newest first.
 
+## v1.4.1
+
+- The tests and examples use made-up names. The app works as before.
+
 ## v1.4.0
 
 - **`podman-audit all`**: all three audits in one report with one exit status, for cron and timers. [How to use it](docs/all.md).

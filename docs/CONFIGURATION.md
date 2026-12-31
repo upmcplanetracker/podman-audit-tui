@@ -78,7 +78,7 @@ Before v1.3.0 there is no `--uninstall`: use the command from the table, or dele
 
 ```bash
 sudo apt install python3-venv jq bsdextrautils perl
-curl -L https://github.com/upmcplanetracker/podman-audit-tui/archive/refs/tags/v1.4.0.tar.gz |
+curl -L https://github.com/upmcplanetracker/podman-audit-tui/archive/refs/tags/v1.4.1.tar.gz |
   tar xz -C ~/bin --strip-components=1 --wildcards '*/podman-audit' '*/podman_audit'
 podman-audit
 ```

@@ -33,8 +33,8 @@ SOCKETS = [
 ]
 USERS = [
     "runs\tcaddy\tuser\tcaddy.container\tcaddy->100999",
-    "runs\tapp\troot\tnone\troot->eric\tnone found\ttrue\t",
-    "runs\tmember\tmixed\tpod1.kube\troot->eric, abc->100910\tPUID/PGID\ttrue\t",
+    "runs\tapp\troot\tnone\troot->anna\tnone found\ttrue\t",
+    "runs\tmember\tmixed\tpod1.kube\troot->anna, abc->100910\tPUID/PGID\ttrue\t",
     "runs\told\tstopped",
 ]
 
@@ -126,7 +126,7 @@ def test_json(run: Run) -> None:
     report = json.loads(out)
     assert code == report["status"] == 0
     assert report["format"] == 1
-    assert report["user"] == "eric"
+    assert report["user"] == "anna"
     assert report["containers"]["caddy"] == {
         "running": True,
         "unit": "caddy.container",
@@ -155,7 +155,7 @@ def test_json(run: Run) -> None:
 def test_fail_on_root(run: Run) -> None:
     code, out, _ = run("--fail-on-root", "-q")
     assert code == audit_all.ROOT
-    assert "- app: only as root (your account) (root->eric)" in out
+    assert "- app: only as root (your account) (root->anna)" in out
     assert "member" not in out
     code, out, _ = run("--fail-on-root=any", "-q")
     assert code == audit_all.ROOT
@@ -188,9 +188,9 @@ def test_findings_that_make_no_sense(run: Run, world: World) -> None:
 
 
 def test_names_are_cleaned(run: Run, world: World) -> None:
-    world.find("users", ["runs\tapp\troot\tnone\t\x1b[31mev\u202eil->eric\t\ttrue\t"])
+    world.find("users", ["runs\tapp\troot\tnone\t\x1b[31mev\u202eil->anna\t\ttrue\t"])
     out = run("--fail-on-root")[1]
-    assert "evil->eric" in out
+    assert "evil->anna" in out
     assert "\x1b" not in out
 
 
@@ -214,7 +214,7 @@ def test_compare(run: Run, world: World, identity: Identity) -> None:
     world.change("network", "443/tcp|any6|[::]|443", "443/tcp|any6|[::]|8443")
     world.change("ip", "address\tweb\tapp\t10.89.0.3", "address\tdb\tapp\t10.90.0.3")
     world.find("ip", [*world.lines["ip"], "network\tdb\tbridge\tinternal\t10.90.0.0/24"])
-    world.find("users", [*USERS[1:3], "runs\tnew\troot\tnew.container\troot->eric\t\ttrue\t"])
+    world.find("users", [*USERS[1:3], "runs\tnew\troot\tnew.container\troot->anna\t\ttrue\t"])
     code, out, _ = run("--compare", "--json", "-q")
     assert code == audit_all.CHANGED
     assert json.loads(out)["changes"] == [
@@ -240,10 +240,10 @@ def test_a_stopped_container_keeps_its_past(run: Run, world: World) -> None:
     assert "- caddy: stopped\n" in out
     assert run("--compare", "-q") == (0, "", "")
     world.find("network", SOCKETS)
-    world.find("users", ["runs\tcaddy\troot\tcaddy.container\troot->eric\t\ttrue\t", *USERS[1:]])
+    world.find("users", ["runs\tcaddy\troot\tcaddy.container\troot->anna\t\ttrue\t", *USERS[1:]])
     out = run("--compare", "-q")[1]
     assert "- caddy: runs again\n" in out
-    assert "- caddy: runs only as root (root->eric), before: not as root\n" in out
+    assert "- caddy: runs only as root (root->anna), before: not as root\n" in out
     assert "443" not in out
 
 
@@ -254,7 +254,7 @@ def test_unknown_is_no_change(run: Run, world: World, identity: Identity) -> Non
     world.find(
         "users",
         [
-            "runs\tcaddy\troot\tcaddy.container\troot->eric\t\ttrue\trecent",
+            "runs\tcaddy\troot\tcaddy.container\troot->anna\t\ttrue\trecent",
             "incomplete\tapp",
             "incomplete\tmember",
             USERS[3],
@@ -276,7 +276,7 @@ def test_unknown_is_no_change(run: Run, world: World, identity: Identity) -> Non
 
 def test_root_for_a_moment_is_no_change(run: Run, world: World) -> None:
     run("--compare")
-    rooty = "runs\tcaddy\tmixed\tcaddy.container\tcaddy->100999, root->eric\t\ttrue\t"
+    rooty = "runs\tcaddy\tmixed\tcaddy.container\tcaddy->100999, root->anna\t\ttrue\t"
     world.find("users", [rooty, *USERS[1:]])
     again = world.folder / "users.again"
     again.write_text(f"{USERS[0]}\n")
@@ -285,7 +285,7 @@ def test_root_for_a_moment_is_no_change(run: Run, world: World) -> None:
     again.write_text(f"{rooty}\n")
     code, out, _ = run("--compare", "-q")
     assert code == audit_all.CHANGED
-    assert "caddy: runs as root and others (caddy->100999, root->eric), before: not as root" in out
+    assert "caddy: runs as root and others (caddy->100999, root->anna), before: not as root" in out
 
 
 def test_a_warning_and_a_changed_network(run: Run, world: World) -> None:
@@ -383,7 +383,7 @@ def test_message_only_if_there_is_something(run: Run, identity: Identity, server
     ((headers, body),) = server.got
     assert headers["Title"].endswith(": container runs as root")
     assert headers["Authorization"] == "Bearer tk_1"
-    assert body.splitlines()[-1] == "- app: only as root (your account) (root->eric)"
+    assert body.splitlines()[-1] == "- app: only as root (your account) (root->anna)"
 
 
 def test_webhook(run: Run, identity: Identity, server: Server) -> None:
