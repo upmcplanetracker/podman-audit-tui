@@ -95,7 +95,7 @@ Open **Containers** on a page, then use **All**, **None**, or tick them one by o
 
 ## Saved files
 
-`<name>[_<computer>]_<date>_<time>.txt`, for example `podman-ip-inspector_pihole1_2026-12-30_07-05-09.txt`.
+`<name>[_<computer>]_<date>_<time>.txt`, for example `podman-ip-inspector_server1_2026-12-30_07-05-09.txt`.
 
 - Date and time are those of the run, in local time. They are also in the first lines of the file, with the user, the command and the exit status.
 - Spaces and special characters in the name become `_`. The folder must exist, and may contain spaces.
